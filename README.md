@@ -125,7 +125,7 @@ groups = { helpers = ["shapes.to*"] }
 ```markdown
 :::{lua:auto-class} Square
 :with-summary:
-:dialect-preset: google
+:dialect-preset: doxygen
 :::
 ```
 
@@ -135,14 +135,16 @@ groups = { helpers = ["shapes.to*"] }
 - `:dialect-preset:` says how the doc comments shown are read, whatever the
   settings say: `plain`, `google`, `numpy`, `sphinx`, `doxygen` or `jsdoc`.
   `sphinx` is written in reStructuredText, `doxygen` and `jsdoc` in
-  Markdown, and the others in the markup set.
+  Markdown, and the others in the markup set. Only `jsdoc`, the default, and
+  `doxygen` read annotations: with the others, `@param` and the like are
+  shown as text.
 
 The setting `auto_directive_defaults` gives them another default:
 
 ```toml
 [auto_directive_defaults]
 with-summary = true
-dialect-preset = "google"
+dialect-preset = "doxygen"
 ```
 
 `:no-summary:` and `:with-members:` deviate from it on one directive.
@@ -159,7 +161,7 @@ root = "api"             # required: the directory of the pages
 split = "class"          # a page per module (default), class or item
 markup = "md"            # of the built-in templates, or "rst"
 # templates = "templates"  # a directory of your own Jinja templates
-exclude = ["internal.*"]
+exclude = ["internal.**"]
 ```
 
 The module `io.read` is on `api/io/read/index`, and with `split = "class"`
@@ -168,7 +170,9 @@ its class `Reader` on `api/io/read/Reader`.
 A template places items with the auto directives, `{{ auto(item) }}`; yours
 are files named for what a page is about, such as `module.md.jinja`,
 `class.md.jinja` or `item.md.jinja`. A pattern in `exclude` that fits a
-module leaves out the pages below it too.
+module leaves out the pages below it too. `*` stands for any characters
+within one part of a name, `**` across parts: `internal.**` fits
+`internal.x.y` also if there is no module `internal.x`.
 
 A page you write at the path of a generated one takes its place, and links
 to an item go to the written page that places it.
