@@ -95,8 +95,13 @@ pub(crate) struct Scope<'s> {
 
 impl<'s> Scope<'s> {
     /// Reads the statements of `block` and the `comments` of its file, whose
-    /// text is `text`.
-    pub fn read(block: Option<&LuaBlock>, comments: &[LuaComment], text: &'s str) -> Self {
+    /// text is `text`; `is_broken` if some of it is not Lua.
+    pub fn read(
+        block: Option<&LuaBlock>,
+        comments: &[LuaComment],
+        text: &'s str,
+        is_broken: bool,
+    ) -> Self {
         let mut scope = Self {
             text,
             ..Self::default()
@@ -107,6 +112,9 @@ impl<'s> Scope<'s> {
         if let Some(block) = block {
             scope.block(block);
             scope.returns(block);
+            if is_broken && scope.returned.is_none() {
+                scope.recover(block);
+            }
         }
         let code = block.and_then(|b| b.get_stats().next());
         let code = code.map_or(usize::MAX, |stat| start_of(&stat));
@@ -264,6 +272,44 @@ impl<'s> Scope<'s> {
         self.returned = Some(id);
     }
 
+    /// Finds what the file of `block` returns when a mistake hides it: a
+    /// `return` at its end is then in the function or the table that is not
+    /// closed. Without one it is the first table with names in it.
+    fn recover(&mut self, block: &LuaBlock) {
+        let returns = block
+            .descendants::<LuaStat>()
+            .filter_map(|stat| match stat {
+                LuaStat::ReturnStat(stat) => Some(stat),
+                _ => None,
+            });
+        let last = returns.last().filter(|stat| {
+            let rest = self.text.get(end_of(stat)..).unwrap_or_default();
+            is_blank(rest)
+        });
+        if let Some(last) = last {
+            let blocks = last.syntax().ancestors().filter_map(LuaBlock::cast);
+            let mut blocks: Vec<LuaBlock> = blocks.collect();
+            // That of the file is read.
+            blocks.pop();
+            for inner in blocks.iter().rev() {
+                self.block(inner);
+            }
+            if let Some(inner) = blocks.first() {
+                self.returns(inner);
+            }
+            let is_table = |id| matches!(self.slots[self.follow(id)].value, Value::Table);
+            self.returned = self.returned.filter(|id| is_table(*id));
+        }
+        if self.returned.is_none() {
+            let mut locals: Vec<SlotId> = self.locals.values().copied().collect();
+            locals.sort_unstable();
+            self.returned = locals.into_iter().find(|id| {
+                let slot = &self.slots[*id];
+                slot.ty.is_none() && !slot.fields.is_empty()
+            });
+        }
+    }
+
     fn slot(&mut self, name: &str, written: &str) -> SlotId {
         self.slots.push(Slot {
             name: name.to_owned(),
@@ -287,6 +333,7 @@ impl<'s> Scope<'s> {
 
     /// The name `name` stands for, new if there is none yet.
     fn named(&mut self, name: &LuaVarExpr) -> Option<SlotId> {
+        let at = start_of(name);
         match name {
             LuaVarExpr::NameExpr(name) => {
                 let name = name.get_name_text()?;
@@ -294,6 +341,7 @@ impl<'s> Scope<'s> {
                     return Some(id);
                 }
                 let id = self.slot(&name, &name);
+                self.slots[id].at = at;
                 self.globals.push(id);
                 Some(id)
             }
@@ -306,6 +354,9 @@ impl<'s> Scope<'s> {
                 let key = key(&index.get_index_key()?)?;
                 let is_method = index.get_index_token().is_some_and(|t| t.is_colon());
                 let id = self.field(table, &key, &index.get_text());
+                if !self.slots[id].is_declared && self.slots[id].at == 0 {
+                    self.slots[id].at = at;
+                }
                 self.slots[id].is_method |= is_method && !self.slots[id].is_declared;
                 Some(id)
             }
@@ -337,9 +388,21 @@ impl<'s> Scope<'s> {
     /// code from there to `end`. Of several values, the first with a comment
     /// is documented.
     fn give(&mut self, id: SlotId, given: Slot, start: usize, end: Option<usize>) {
+        // An alias is of no code, and a class of nothing but a table.
+        let is_returned = self.slots[id].name.is_empty();
+        let may_have_type = match given.value {
+            Value::Function(_) | Value::Literal(_) => false,
+            Value::Table => true,
+            _ => !is_returned,
+        };
         let comment = end.and_then(|end| self.comment_of(start, end));
-        let (said, ty) =
-            comment.map_or((None, None), |c| (c.said.clone(), c.types.last().copied()));
+        let (said, types) =
+            comment.map_or((None, Vec::new()), |c| (c.said.clone(), c.types.clone()));
+        let is_alias = |ty: usize| matches!(self.types[ty].said.declares, Declares::Alias(_));
+        let ty = types
+            .into_iter()
+            .rev()
+            .find(|ty| may_have_type && !is_alias(*ty));
         if let Some(ty) = ty {
             let declared = &mut self.types[ty];
             declared.slot = declared.slot.or(Some(id));

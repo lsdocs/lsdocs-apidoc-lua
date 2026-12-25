@@ -4,12 +4,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use emmylua_parser::{LuaAstNode, LuaComment, LuaLanguageLevel, LuaParser, ParserConfig};
-use lsdocs_apidoc::{Item, ItemKind, Location};
+use lsdocs_apidoc::{Item, ItemKind, Location, Visibility};
 use lsdocs_apidoc_plugin::{Extracted, Run};
 use lsdocs_plugin_sdk::protocol::Diagnostic;
 
 use crate::files::{self, LuaFile};
-use crate::items::{Builder, Placed, in_order};
+use crate::items::{Builder, Placed, in_order, merge, take_docs};
 use crate::problem;
 use crate::scope::Scope;
 
@@ -38,7 +38,22 @@ pub(crate) fn extract(
         run.progress(&file.shown, percent);
         out.files.push(file.shown.clone());
         match std::fs::read_to_string(&file.path) {
-            Ok(source) => read.push(module(file, source, level, &mut out.diagnostics)),
+            Ok(source) => {
+                let read_file = || {
+                    let mut problems = Vec::new();
+                    let module = module(file, source, level, &mut problems);
+                    (module, problems)
+                };
+                match on_large_stack(read_file) {
+                    Ok((module, problems)) => {
+                        read.push(module);
+                        out.diagnostics.extend(problems);
+                    }
+                    Err(e) => out
+                        .diagnostics
+                        .push(problem(format!("cannot read {}: {e}", file.shown))),
+                }
+            }
             Err(e) => out
                 .diagnostics
                 .push(problem(format!("cannot read {}: {e}", file.shown))),
@@ -46,6 +61,20 @@ pub(crate) fn extract(
     }
     out.items = nested(put_together(read));
     Ok(out)
+}
+
+/// What `read` gives, run where there is room for code nested deeply: the
+/// parser calls itself for each level.
+fn on_large_stack<T: Send>(read: impl FnOnce() -> T + Send) -> Result<T, String> {
+    const SIZE: usize = 256 * 1024 * 1024;
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().stack_size(SIZE);
+        let running = thread.spawn_scoped(scope, read);
+        let running = running.map_err(|e| e.to_string())?;
+        running
+            .join()
+            .map_err(|_| "the parser failed on it".to_owned())
+    })
 }
 
 /// `modules`, each a member of the one its name is in, if there is one.
@@ -128,9 +157,9 @@ fn module(
     let tree = LuaParser::parse(&text, ParserConfig::with_level(level));
     let root = tree.get_red_root();
     let comments: Vec<LuaComment> = root.descendants().filter_map(LuaComment::cast).collect();
-    report(&source, &tree, &comments, problems);
+    let is_broken = report(&source, &tree, &comments, problems);
     let block = tree.get_chunk_node().get_block();
-    let scope = Scope::read(block.as_ref(), &comments, &text);
+    let scope = Scope::read(block.as_ref(), &comments, &text, is_broken);
     let named = scope.meta.clone().flatten().filter(|name| name != "_");
     let path = named.as_ref().map_or_else(
         || file.module.clone(),
@@ -138,6 +167,10 @@ fn module(
     );
     let mut item = Item::new(ItemKind::Module, path);
     item.location = Some(source.location(0));
+    let is_private = file.module.last().is_some_and(|name| name.starts_with('_'));
+    if is_private && scope.meta.is_none() {
+        item.visibility = Visibility::Private;
+    }
     let location = |at: usize| source.location(at);
     let mut builder = Builder::new(&scope, &location);
     let members = builder.module(&mut item, named.is_some());
@@ -200,10 +233,6 @@ fn put_together(mut read: Vec<Module>) -> Vec<Item> {
             left.push((at, item));
         }
         module.members.extend(left);
-        // A field that is another module is that.
-        module
-            .members
-            .retain(|(_, item)| !modules.contains(&item.path));
         for (_, item) in &mut module.members {
             let Some(of) = item.reexport_of.take() else {
                 continue;
@@ -222,9 +251,6 @@ fn put_together(mut read: Vec<Module>) -> Vec<Item> {
                 item.signature = None;
             }
         }
-        module
-            .members
-            .retain(|(_, item)| item.reexport_of.as_ref() != Some(&item.path));
     }
     let mut out: Vec<Item> = Vec::new();
     for module in read {
@@ -248,6 +274,7 @@ fn put_together(mut read: Vec<Module>) -> Vec<Item> {
             merge(known, item);
         }
     }
+    settle(&mut out);
     out
 }
 
@@ -305,45 +332,61 @@ fn find<'i>(item: &'i mut Item, path: &[String]) -> Option<&'i mut Item> {
     item.members.iter_mut().find_map(|m| find(m, path))
 }
 
-/// Adds `other`, more of what `known` is.
-fn merge(known: &mut Item, other: Item) {
-    if known.docs.is_none() && other.docs.is_some() {
-        known.docs = other.docs;
-        known.docs_map = other.docs_map;
-        known.docs_nodes = other.docs_nodes;
-        // Its text is there.
-        known.location = other.location;
-    }
-    for base in other.bases {
-        if !known.bases.contains(&base) {
-            known.bases.push(base);
-        }
-    }
-    known.sections.extend(other.sections);
-    known.signature = known.signature.take().or(other.signature);
-    known.ty = known.ty.take().or(other.ty);
-    known.extra.extend(other.extra);
-    for member in other.members {
-        match known.members.iter_mut().find(|m| m.path == member.path) {
-            Some(first) if first.docs.is_none() && member.docs.is_some() => {
-                let members = std::mem::take(&mut first.members);
-                *first = member;
-                first.members.extend(members);
+/// Leaves out what is documented twice: a field of a module that is another
+/// module, or one of its types.
+fn settle(modules: &mut [Item]) {
+    let is_field = |m: &Item| m.kind == ItemKind::Variable || m.reexport_of.is_some();
+    for i in 0..modules.len() {
+        let mut members: Vec<Item> = Vec::new();
+        let mut fields: Vec<Item> = Vec::new();
+        for member in std::mem::take(&mut modules[i].members) {
+            let has_module = modules.iter().any(|m| m.path == member.path);
+            if is_field(&member) && has_module {
+                fields.push(member);
+            } else {
+                members.push(member);
             }
-            Some(_) => {}
-            None => known.members.push(member),
         }
+        for mut field in fields {
+            let module = modules.iter_mut().find(|m| m.path == field.path);
+            match module {
+                Some(module) if module.docs.is_none() => take_docs(module, &mut field),
+                _ if field.docs.is_some() => members.push(field),
+                _ => {}
+            }
+        }
+        let is_type = |item: &Item| item.kind.is_type() || item.kind == ItemKind::TypeAlias;
+        let of_types: HashSet<Vec<String>> = members
+            .iter()
+            .filter(|m| is_type(m))
+            .map(|m| m.path.clone())
+            .collect();
+        let (fields, mut members): (Vec<Item>, Vec<Item>) = members
+            .into_iter()
+            .partition(|m| is_field(m) && of_types.contains(&m.path));
+        for mut field in fields {
+            if field.reexport_of.is_some() {
+                field.signature = None;
+            }
+            let known = members.iter_mut().find(|m| m.path == field.path);
+            if let Some(known) = known {
+                merge(known, field);
+            }
+        }
+        members.retain(|m| m.reexport_of.as_ref() != Some(&m.path));
+        modules[i].members = members;
     }
 }
 
 /// Reports what cannot be parsed of `source`: the first mistake in its code,
 /// as others may come of it, and each line of annotations with one.
+/// Whether there is one in the code.
 fn report(
     source: &Source<'_>,
     tree: &emmylua_parser::LuaSyntaxTree,
     comments: &[LuaComment],
     problems: &mut Vec<Diagnostic>,
-) {
+) -> bool {
     let mut lines = Vec::new();
     let mut is_code_reported = false;
     for error in tree.get_errors() {
@@ -371,4 +414,5 @@ fn report(
             problems.push(source.problem(at, &error.message));
         }
     }
+    is_code_reported
 }

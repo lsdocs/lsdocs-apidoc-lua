@@ -80,6 +80,8 @@ pub(crate) struct Annotations {
     pub overloads: Vec<Signature>,
     /// The type of a variable, or what an alias stands for.
     pub ty: Option<String>,
+    /// What that type says of calling it, if it is a function's.
+    pub signature: Option<Signature>,
     pub bases: Vec<String>,
     pub fields: Vec<FieldDoc>,
     /// What can be done with a class's objects, each as an expression and
@@ -204,6 +206,20 @@ fn range_of(node: &LuaSyntaxNode) -> (usize, usize) {
     (range.start().into(), range.end().into())
 }
 
+/// The blank ones of `lines`, but not those in a fenced block of code.
+fn breaks(lines: &[Line<'_>]) -> impl Iterator<Item = usize> {
+    let mut fence: Option<&str> = None;
+    lines.iter().enumerate().filter_map(move |(i, line)| {
+        let text = line.text.trim();
+        match fence {
+            Some(open) if text.starts_with(open) => fence = None,
+            Some(_) => {}
+            None => fence = ["```", "~~~"].into_iter().find(|f| text.starts_with(f)),
+        }
+        (fence.is_none() && text.is_empty()).then_some(i)
+    })
+}
+
 /// `lines` without blank ones around them and the indentation they share.
 fn dedent<'s>(lines: &[Line<'s>]) -> Vec<Line<'s>> {
     let Some(first) = lines.iter().position(|l| !l.is_blank()) else {
@@ -326,7 +342,8 @@ type Choice<'s> = (String, Option<Line<'s>>);
 
 /// Takes the values a type goes on with (`| "x" # text`) off `lines`.
 fn take_choices<'s>(lines: &mut Vec<Line<'s>>) -> Vec<Choice<'s>> {
-    let starts_one = |l: &&Line| l.text.trim_start().starts_with('|');
+    // Not the row of a table, which has a space before it.
+    let starts_one = |l: &&Line| l.text.starts_with('|');
     let len = lines.iter().take_while(starts_one).count();
     let read = |line: Line<'s>| {
         // `|>` and `|+` mark defaults.
@@ -393,7 +410,7 @@ impl<'s> Tagged<'s> {
     /// Its text: its own and the lines right after it, up to a blank one.
     /// What is after that is none of it.
     fn text(&self) -> (Vec<Line<'s>>, &[Line<'s>]) {
-        let end = self.rest.iter().position(Line::is_blank);
+        let end = breaks(&self.rest).next();
         let (goes_on, after) = self.rest.split_at(end.unwrap_or(self.rest.len()));
         let mut lines: Vec<Line> = self.own.iter().copied().collect();
         lines.extend(dedent(goes_on));
@@ -413,6 +430,20 @@ impl<'s> Tagged<'s> {
     /// is before it.
     fn takes_lines_above(&self) -> bool {
         self.is_type() || matches!(self.tag, LuaDocTag::Field(_)) && self.own.is_none()
+    }
+
+    /// Whether it is about a function, so not about a type declared before
+    /// it in the same comment.
+    fn is_of_function(&self) -> bool {
+        let tag = &self.tag;
+        matches!(
+            tag,
+            LuaDocTag::Param(_)
+                | LuaDocTag::Return(_)
+                | LuaDocTag::Generic(_)
+                | LuaDocTag::Async(_)
+                | LuaDocTag::Nodiscard(_)
+        )
     }
 
     /// Whether it is passed on as it is written, with all its lines.
@@ -442,7 +473,7 @@ fn tagged<'s>(comment: &LuaComment, lines: &[Line<'s>]) -> (Vec<Line<'s>>, Vec<T
         let last = last.max(*line);
         let own = unmarked(lines[last].from(end).trimmed());
         let mut rest = lines.get(last + 1..next).unwrap_or_default().to_vec();
-        let choices = if own.is_blank() && has_type(tag) {
+        let choices = if has_type(tag) {
             take_choices(&mut rest)
         } else {
             Vec::new()
@@ -537,6 +568,9 @@ fn values<'s>(node: &LuaSyntaxNode) -> Vec<Value<'s>> {
         } else if let (Some(token), Some(value)) = (child.as_token(), out.last_mut()) {
             match token.kind().into() {
                 LuaTokenKind::TkEndOfLine => new_line = true,
+                LuaTokenKind::TkRightParen if value.name.is_none() => {
+                    value.end = token.text_range().end().into();
+                }
                 LuaTokenKind::TkName if !new_line && value.name.is_none() => {
                     value.name = Some(token.text().to_owned());
                     value.end = token.text_range().end().into();
@@ -552,6 +586,21 @@ fn values<'s>(node: &LuaSyntaxNode) -> Vec<Value<'s>> {
 pub(crate) fn text_of(node: &LuaSyntaxNode) -> String {
     let mut out = String::new();
     write(node, &mut out, &mut None);
+    // The bracket that opens a type at its start is not in the type's node.
+    let mut depth = 0i32;
+    let mut missing = 0i32;
+    let tokens = node.descendants_with_tokens();
+    for token in tokens.filter_map(|child| child.into_token()) {
+        match token.kind().into() {
+            LuaTokenKind::TkLeftParen => depth += 1,
+            LuaTokenKind::TkRightParen => depth -= 1,
+            _ => {}
+        }
+        missing = missing.max(-depth);
+    }
+    for _ in 0..missing {
+        out.insert(0, '(');
+    }
     out
 }
 
@@ -738,6 +787,9 @@ fn operator(name: &str, operator: &str, params: &[String], returns: Option<Strin
 /// Whether `word`, where the name of a returned value goes, starts a
 /// sentence about it.
 fn starts_a_sentence(word: &str) -> bool {
+    if !word.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        return true;
+    }
     const WORDS: [&str; 16] = [
         "a", "an", "all", "any", "both", "each", "false", "how", "if", "nil", "the", "this",
         "true", "what", "when", "whether",
@@ -882,7 +934,7 @@ fn add_returns(docs: &mut DocText, returns: &[(Value<'_>, Vec<Line<'_>>)]) {
 /// The last lines of `rest` with no blank one after or between them, and
 /// those before.
 fn last_paragraph<'l, 's>(rest: &'l [Line<'s>]) -> (&'l [Line<'s>], &'l [Line<'s>]) {
-    let start = rest.iter().rposition(Line::is_blank).map_or(0, |i| i + 1);
+    let start = breaks(rest).last().map_or(0, |i| i + 1);
     rest.split_at(start)
 }
 
@@ -892,11 +944,23 @@ pub(crate) fn read(comment: &LuaComment, source: &str) -> Comment {
     let (head, mut tags) = tagged(comment, &lines);
     // The lines above some tags are theirs.
     let mut above: Vec<Vec<Line>> = tags.iter().map(|_| Vec::new()).collect();
-    for i in 1..tags.len() {
-        if tags[i].takes_lines_above() && !tags[i - 1].is_other() {
-            let (before, own) = last_paragraph(&tags[i - 1].rest);
+    let mut is_in_type = false;
+    for i in 0..tags.len() {
+        let starts_function = is_in_type && tags[i].is_of_function();
+        is_in_type = tags[i].is_type() || is_in_type && !starts_function;
+        let Some(last) = i.checked_sub(1).filter(|last| !tags[*last].is_other()) else {
+            continue;
+        };
+        if starts_function {
+            above[i] = std::mem::take(&mut tags[last].rest);
+            continue;
+        }
+        let is_field = |tag: &Tagged| matches!(tag.tag, LuaDocTag::Field(_));
+        let is_of_neither = is_field(&tags[i]) && is_field(&tags[last]) && tags[last].own.is_none();
+        if tags[i].takes_lines_above() || is_of_neither {
+            let (before, own) = last_paragraph(&tags[last].rest);
             above[i] = own.to_vec();
-            tags[i - 1].rest = before.to_vec();
+            tags[last].rest = before.to_vec();
         }
     }
     let mut meta = None;
@@ -905,8 +969,9 @@ pub(crate) fn read(comment: &LuaComment, source: &str) -> Comment {
     now.said.at = range_of(comment.syntax()).0;
     now.add_body(&head);
     for (tag, above) in tags.iter().zip(above) {
-        if tag.is_type() {
-            if now.said.declares != Declares::Following {
+        let is_in_type = now.said.declares != Declares::Following;
+        if tag.is_type() || is_in_type && tag.is_of_function() {
+            if is_in_type {
                 done.push(std::mem::take(&mut now).done());
             }
             now.said.at = tag.at;
@@ -955,6 +1020,9 @@ impl<'s> Reading<'s> {
             LuaDocTag::Type(ty) => {
                 let types: Vec<String> = ty.get_type_list().map(|t| text_of(t.syntax())).collect();
                 said.ty = Some(types.join(", ")).filter(|t| !t.is_empty());
+                if let Some(LuaDocType::Func(function)) = ty.get_type_list().next() {
+                    said.signature = Some(signature_of(&function));
+                }
             }
             LuaDocTag::Generic(generic) => {
                 said.generics
@@ -1048,6 +1116,26 @@ impl<'s> Reading<'s> {
                     start.push(' ');
                 }
                 self.tags.push(TagText::Tag(start, text, Vec::new()));
+                self.add_body(after);
+                return;
+            }
+            LuaDocTag::Other(_) if tag.written.text.starts_with("@vararg ") => {
+                let (mut text, after) = tag.text();
+                let own = tag.written.cut("@vararg ".len()).trimmed();
+                let end = own.text.find(' ').unwrap_or(own.text.len());
+                let mut param = param("...", false, None);
+                param.ty = Some(own.text[..end].to_owned());
+                said.params.push(param);
+                said.params_at.push(tag.at);
+                let own = unmarked(own.cut(end).trimmed());
+                text.splice(
+                    ..usize::from(tag.own.is_some()),
+                    Some(own).filter(|l| !l.is_blank()),
+                );
+                if !text.is_empty() {
+                    let start = "@param ... ".to_owned();
+                    self.tags.push(TagText::Tag(start, text, Vec::new()));
+                }
                 self.add_body(after);
                 return;
             }

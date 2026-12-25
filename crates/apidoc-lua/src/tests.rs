@@ -5,6 +5,7 @@ mod classes;
 mod members;
 mod modules;
 mod pages;
+mod reported;
 
 use std::path::PathBuf;
 

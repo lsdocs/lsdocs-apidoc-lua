@@ -319,7 +319,10 @@ return M
         ]
     );
     let i = find(&items, "m.i");
-    assert_eq!(i.sections, [("Lua version".to_owned(), "5.2".to_owned())]);
+    assert_eq!(
+        i.sections,
+        [("Lua version".to_owned(), "``5.2``".to_owned())]
+    );
     assert!(i.extra.contains_key("nodiscard"));
 }
 

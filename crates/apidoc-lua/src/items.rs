@@ -21,6 +21,9 @@ enum In {
     Enum,
 }
 
+/// How deep tables in tables are read: names may be shared by many.
+const DEPTH: usize = 8;
+
 /// Builds the items of a file.
 pub(crate) struct Builder<'a> {
     pub scope: &'a Scope<'a>,
@@ -172,6 +175,8 @@ impl<'a> Builder<'a> {
             item.location = Some((self.location)(field.at));
             item.visibility = field.visibility.unwrap_or(by_name(&field.name));
             item.ty = Some(field.ty.clone()).filter(|t| !t.is_empty());
+            // For the function it may be given.
+            item.signature.clone_from(&field.signature);
             if field.optional {
                 item.extra.insert("optional".to_owned(), String::new());
             }
@@ -183,25 +188,10 @@ impl<'a> Builder<'a> {
                 out.push((at, item));
                 continue;
             };
-            if item.kind.is_callable() {
-                let field = fields.iter().find(|f| Some(&f.name) == item.path.last());
-                if let Some(typed) = field.and_then(|f| f.signature.as_ref())
-                    && item.overloads.is_empty()
-                {
-                    fill(item.signature.get_or_insert_default(), typed);
-                }
-            } else {
-                item.ty = item.ty.take().or(known.ty.take());
-                item.extra.append(&mut known.extra);
-            }
-            if item.docs.is_none() {
-                item.docs = known.docs.take();
-                item.docs_map = std::mem::take(&mut known.docs_map);
-                item.docs_nodes = std::mem::take(&mut known.docs_nodes);
-            }
-            if item.visibility == Visibility::Public {
-                item.visibility = known.visibility;
-            }
+            merge(
+                &mut item,
+                std::mem::replace(known, Item::new(ItemKind::Field, Vec::new())),
+            );
             *known = item;
         }
         out
@@ -209,7 +199,7 @@ impl<'a> Builder<'a> {
 
     /// What is in the table `table` at `path`.
     fn members(&mut self, table: SlotId, path: &[String], within: In) -> Vec<Placed> {
-        if self.reading.contains(&table) {
+        if self.reading.len() >= DEPTH || self.reading.contains(&table) {
             return Vec::new();
         }
         self.reading.push(table);
@@ -236,7 +226,6 @@ impl<'a> Builder<'a> {
         }
         if let Value::Module(name) = &of.value
             && within == In::Module
-            && slot.said.is_none()
         {
             let name = name.split(['.', '/']).map(str::to_owned).collect();
             return Some(self.elsewhere(slot, path, name));
@@ -250,7 +239,7 @@ impl<'a> Builder<'a> {
         };
         let is_function = params.is_some() || said.is_some_and(Annotations::is_callable);
         let kind = match within {
-            In::Enum => ItemKind::Variant,
+            In::Enum if params.is_none() => ItemKind::Variant,
             _ if is_function && slot.is_method => ItemKind::Method,
             _ if is_function => ItemKind::Function,
             In::Class => ItemKind::Field,
@@ -259,7 +248,8 @@ impl<'a> Builder<'a> {
         let is_table =
             slot.name != of.name || matches!(of.value, Value::Table) || !of.fields.is_empty();
         let mut item = Item::new(kind, path);
-        if within == In::Enum {
+        let is_value = item.kind == ItemKind::Variant;
+        if is_value {
             item.construct = Some("field".to_owned());
         }
         if !is_function && is_table {
@@ -280,7 +270,7 @@ impl<'a> Builder<'a> {
         if let Some(said) = said {
             self.describe(&mut item, said);
         }
-        if is_function && within != In::Enum {
+        if is_function && !is_value {
             self.callable(&mut item, slot, params, said);
         } else {
             if let Value::Literal(value) = &of.value {
@@ -296,6 +286,9 @@ impl<'a> Builder<'a> {
         let mut item = Item::new(ItemKind::Other(REEXPORT.to_owned()), path);
         item.location = Some((self.location)(slot.at));
         item.visibility = by_name(&slot.name);
+        if let Some(said) = &slot.said {
+            self.describe(&mut item, said);
+        }
         item.signature = Some(Signature {
             text: Some(format!("{} = {}", item.path.join("."), of.join("."))),
             ..Signature::default()
@@ -334,6 +327,9 @@ impl<'a> Builder<'a> {
             }
             signature.params = params.iter().map(|name| new_param(name)).collect();
             fill_params(&mut signature.params, &documented);
+            if let Some(typed) = &said.signature {
+                fill(&mut signature, typed);
+            }
         }
         item.signature = Some(signature);
         for overload in &said.overloads {
@@ -354,7 +350,7 @@ impl<'a> Builder<'a> {
             item.visibility = visibility;
         }
         if let Some(version) = &said.version {
-            let section = ("Lua version".to_owned(), version.clone());
+            let section = ("Lua version".to_owned(), format!("``{version}``"));
             item.sections.push(section);
         }
         item.extra.extend(said.extra.clone());
@@ -422,5 +418,79 @@ fn fill(signature: &mut Signature, known: &Signature) {
     }
     if signature.modifiers.is_empty() {
         signature.modifiers.clone_from(&known.modifiers);
+    }
+}
+
+/// Whether something is said of `item`.
+fn is_documented(item: &Item) -> bool {
+    item.docs.is_some() || item.overloads.iter().any(|o| o.docs.is_some())
+}
+
+/// Gives `item` the text of `other`, and the file it is in.
+pub(crate) fn take_docs(item: &mut Item, other: &mut Item) {
+    item.docs = other.docs.take();
+    item.docs_map = std::mem::take(&mut other.docs_map);
+    item.docs_nodes = std::mem::take(&mut other.docs_nodes);
+    let file = |item: &Item| item.location.as_ref().map(|l| l.file.clone());
+    if file(item) != file(other) {
+        item.location = other.location.take();
+    }
+}
+
+/// Adds what `other` says of the same thing to `known`. The text of the one
+/// that has some is shown, or else that of `known`.
+pub(crate) fn merge(known: &mut Item, mut other: Item) {
+    let holds_others = |item: &Item| item.kind.is_type() || item.kind.is_module();
+    // A function is more than the field that declares it.
+    let is_better = if known.kind.is_callable() == other.kind.is_callable() {
+        !is_documented(known) && is_documented(&other)
+    } else {
+        other.kind.is_callable()
+    };
+    if is_better && !holds_others(known) {
+        std::mem::swap(known, &mut other);
+    }
+    if !is_documented(known) {
+        take_docs(known, &mut other);
+    }
+    known.merged_docs.extend(other.docs);
+    known.merged_docs.extend(other.merged_docs);
+    if known.visibility == Visibility::Public {
+        known.visibility = other.visibility;
+    }
+    if known.kind.is_callable() {
+        if let Some(theirs) = &other.signature
+            && known.overloads.is_empty()
+        {
+            fill(known.signature.get_or_insert_default(), theirs);
+        }
+    } else {
+        known.signature = known.signature.take().or(other.signature);
+        known.ty = known.ty.take().or(other.ty);
+        known.value = known.value.take().or(other.value);
+    }
+    for base in other.bases {
+        if !known.bases.contains(&base) {
+            known.bases.push(base);
+        }
+    }
+    for (title, text) in other.sections {
+        match known.sections.iter_mut().find(|(t, _)| *t == title) {
+            Some((_, all)) if *all == text => {}
+            Some((_, all)) => {
+                all.push('\n');
+                all.push_str(&text);
+            }
+            None => known.sections.push((title, text)),
+        }
+    }
+    for (key, value) in other.extra {
+        known.extra.entry(key).or_insert(value);
+    }
+    for member in other.members {
+        match known.members.iter_mut().find(|m| m.path == member.path) {
+            Some(first) => merge(first, member),
+            None => known.members.push(member),
+        }
     }
 }

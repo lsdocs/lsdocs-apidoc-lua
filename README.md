@@ -60,10 +60,12 @@ return M
 - **Members of a class** are its `---@field`s and what is assigned to the
   variable under the annotation.
 - **Private** is what is marked `---@private` or `---@package` and names
-  starting with `_`; `---@protected` is protected. Neither is shown unless
-  asked for.
+  starting with `_` (but not a `---@meta` file's); `---@protected` is
+  protected. Neither is shown unless asked for.
 
-A name assigned more than once is documented where it first has a comment.
+A name assigned more than once is documented where it first has a comment. A
+class declared in several files has the members of all, and the text of the
+first that has one.
 
 ## Comments
 
@@ -191,5 +193,9 @@ version. It needs nothing besides itself at run time.
 - What a function adds to a table when it runs (`self.side = side` in a
   constructor) is not seen: a `---@field` documents it.
 - A module that returns a function, or what a call makes, has only its own
-  text.
+  text: the first doc comment of the file, or else that over the `return`.
+- What is assigned in a loop or in a function is not seen.
+- Of a file with a mistake in its code, what the parser cannot make out is
+  left out, with a warning. For a missing `end`, that is at the end of the
+  file.
 - LDoc's own tags (`@tparam`, `@treturn`, ...) are not read as such.
