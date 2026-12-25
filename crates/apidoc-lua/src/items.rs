@@ -6,7 +6,7 @@ use crate::annotations::{Annotations, Declares, FieldDoc, joined};
 use crate::scope::{Scope, Slot, SlotId, Value};
 
 /// What the apidoc library calls a name for what is documented elsewhere.
-const REEXPORT: &str = "re-export";
+pub(crate) const REEXPORT: &str = "re-export";
 
 /// An item and where in the file it is.
 pub(crate) type Placed = (usize, Item);
@@ -227,7 +227,16 @@ impl<'a> Builder<'a> {
         if let Value::Module(name) = &of.value
             && within == In::Module
         {
-            let name = name.split(['.', '/']).map(str::to_owned).collect();
+            return Some(self.elsewhere(slot, path, module_path(name)));
+        }
+        // With parameters or a type of its own it is documented here.
+        let is_typed = |said: &Annotations| said.is_callable() || said.ty.is_some();
+        if let Value::Member(module, names) = &of.value
+            && within == In::Module
+            && !slot.said.as_ref().is_some_and(is_typed)
+        {
+            let mut name = module_path(module);
+            name.extend_from_slice(names);
             return Some(self.elsewhere(slot, path, name));
         }
         // Its own comment, or that of what it stands for.
@@ -356,6 +365,11 @@ impl<'a> Builder<'a> {
         }
         item.extra.extend(said.extra.clone());
     }
+}
+
+/// The path of the module that `require` finds by `name`.
+fn module_path(name: &str) -> Vec<String> {
+    name.split(['.', '/']).map(str::to_owned).collect()
 }
 
 fn set_docs(item: &mut Item, docs: &crate::annotations::DocText) {

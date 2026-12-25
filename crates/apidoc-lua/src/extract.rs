@@ -8,6 +8,7 @@ use lsdocs_apidoc::{Item, ItemKind, Location, Visibility};
 use lsdocs_apidoc_plugin::{Extracted, Run};
 use lsdocs_plugin_sdk::protocol::Diagnostic;
 
+use crate::exports::Moves;
 use crate::files::{self, LuaFile};
 use crate::items::{Builder, Placed, in_order, merge, take_docs};
 use crate::links::{self, Targets};
@@ -203,9 +204,12 @@ fn put_together(mut read: Vec<Module>) -> Vec<Item> {
         .filter(|(_, item)| is_class(item))
         .map(|(_, item)| item.path[0].clone())
         .collect();
-    let returned: HashMap<Vec<String>, String> = read
+    let returned: HashMap<Vec<String>, Vec<String>> = read
         .iter()
-        .filter_map(|m| Some((m.item.path.clone(), m.returned.clone()?)))
+        .filter_map(|m| {
+            let ty = m.returned.as_ref()?;
+            Some((m.item.path.clone(), path_of(ty, &classes, &modules)))
+        })
         .collect();
     let types: HashSet<String> = read
         .iter()
@@ -241,21 +245,11 @@ fn put_together(mut read: Vec<Module>) -> Vec<Item> {
         }
         module.members.extend(left);
         for (_, item) in &mut module.members {
-            let Some(of) = item.reexport_of.take() else {
-                continue;
-            };
-            let name = match of.as_slice() {
-                [name] if types.contains(name) => Some(name),
-                _ => returned.get(&of),
-            };
-            item.reexport_of = match name {
-                Some(name) => Some(path_of(name, &classes, &modules)),
-                None => modules.contains(&of).then_some(of),
-            };
-            if item.reexport_of.is_none() {
-                // Of a module that is not documented only the name is known.
-                item.kind = ItemKind::Variable;
-                item.signature = None;
+            // By their names.
+            if let Some([name]) = item.reexport_of.as_deref()
+                && types.contains(name)
+            {
+                item.reexport_of = Some(path_of(name, &classes, &modules));
             }
         }
     }
@@ -288,10 +282,13 @@ fn put_together(mut read: Vec<Module>) -> Vec<Item> {
             merge(known, item);
         }
     }
+    let moves = Moves::new(&out, &returned);
+    moves.apply(&mut out);
     settle(&mut out);
+    let merged = merged.iter().map(|path| moves.path_of(path)).collect();
     let targets = Targets {
         types: &types,
-        path_of: &|name| path_of(name, &classes, &modules),
+        path_of: &|name| moves.path_of(&path_of(name, &classes, &modules)),
         merged: &merged,
     };
     for item in &mut out {

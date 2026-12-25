@@ -33,6 +33,8 @@ pub(crate) enum Value {
     Literal(String),
     /// The module of this name.
     Module(String),
+    /// What a module `require` finds has under these names, one in another.
+    Member(String, Vec<String>),
     /// Something only running the code tells.
     Unknown,
 }
@@ -473,7 +475,12 @@ impl<'s> Scope<'s> {
             }
             LuaExpr::IndexExpr(_) => {
                 let found = self.known(expr, 0);
-                of(found.map_or(Value::Unknown, Value::Same))
+                // One only named so far may be the module's own.
+                let known = found.filter(|id| self.slots[self.follow(*id)].is_declared);
+                match (known, self.required(expr, 0)) {
+                    (None, Some((module, names))) => of(Value::Member(module, names)),
+                    _ => of(found.map_or(Value::Unknown, Value::Same)),
+                }
             }
             LuaExpr::ParenExpr(inner) => match inner.get_expr() {
                 Some(inner) => self.value(&inner),
@@ -484,13 +491,9 @@ impl<'s> Scope<'s> {
                 Some(table) => self.value(&table),
                 None => of(Value::Unknown),
             },
-            LuaExpr::CallExpr(call) if call.is_require() => match first_argument(call) {
-                Some(LuaExpr::LiteralExpr(name)) => match name.get_literal() {
-                    Some(LuaLiteralToken::String(name)) => of(Value::Module(name.get_value())),
-                    _ => of(Value::Unknown),
-                },
-                _ => of(Value::Unknown),
-            },
+            LuaExpr::CallExpr(call) if call.is_require() => {
+                of(required_by(call).map_or(Value::Unknown, Value::Module))
+            }
             // `M or {}`
             LuaExpr::BinaryExpr(binary) => match binary.get_exprs() {
                 Some((_, right @ (LuaExpr::TableExpr(_) | LuaExpr::ClosureExpr(_))))
@@ -528,6 +531,32 @@ impl<'s> Scope<'s> {
             LuaExpr::IndexExpr(index) if depth < DEPTH => {
                 let table = self.known(&index.get_prefix_expr()?, depth + 1)?;
                 self.field_named(self.follow(table), &index_key(index)?)
+            }
+            _ => None,
+        }
+    }
+
+    /// The module `expr` is of, and the names it is under there: none for
+    /// the module itself.
+    fn required(&self, expr: &LuaExpr, depth: usize) -> Option<(String, Vec<String>)> {
+        if depth >= DEPTH {
+            return None;
+        }
+        match expr {
+            LuaExpr::ParenExpr(inner) => self.required(&inner.get_expr()?, depth + 1),
+            LuaExpr::CallExpr(call) if call.is_require() => Some((required_by(call)?, Vec::new())),
+            LuaExpr::NameExpr(name) => {
+                let id = self.local_or_global(&name.get_name_text()?)?;
+                match &self.slots[self.follow(id)].value {
+                    Value::Module(module) => Some((module.clone(), Vec::new())),
+                    Value::Member(module, names) => Some((module.clone(), names.clone())),
+                    _ => None,
+                }
+            }
+            LuaExpr::IndexExpr(index) => {
+                let (module, mut names) = self.required(&index.get_prefix_expr()?, depth + 1)?;
+                names.push(index_key(index)?);
+                Some((module, names))
             }
             _ => None,
         }
@@ -610,6 +639,17 @@ fn of_closure(closure: &LuaClosureExpr) -> Slot {
     Slot {
         value: Value::Function(names.collect()),
         ..Slot::default()
+    }
+}
+
+/// The name of the module `call`, of `require`, is for.
+fn required_by(call: &LuaCallExpr) -> Option<String> {
+    let Some(LuaExpr::LiteralExpr(name)) = first_argument(call) else {
+        return None;
+    };
+    match name.get_literal() {
+        Some(LuaLiteralToken::String(name)) => Some(name.get_value()),
+        _ => None,
     }
 }
 

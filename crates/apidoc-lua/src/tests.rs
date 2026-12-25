@@ -2,6 +2,7 @@
 
 mod annotations;
 mod classes;
+mod exports;
 mod links;
 mod members;
 mod modules;
