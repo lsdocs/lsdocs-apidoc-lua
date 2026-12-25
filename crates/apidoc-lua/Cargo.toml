@@ -13,6 +13,7 @@ exclude = ["pyproject.toml"]
 workspace = true
 
 [dependencies]
+emmylua_parser.workspace = true
 lsdocs-apidoc.workspace = true
 lsdocs-apidoc-plugin.workspace = true
 lsdocs-plugin-sdk.workspace = true

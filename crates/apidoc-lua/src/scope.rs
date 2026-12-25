@@ -1,0 +1,515 @@
+//! The names a file gives to what, read from its statements without
+//! running them.
+
+use std::collections::HashMap;
+
+use emmylua_parser::{
+    BinaryOperator, LuaAstNode, LuaBlock, LuaCallExpr, LuaClosureExpr, LuaComment, LuaExpr,
+    LuaIndexKey, LuaLiteralToken, LuaStat, LuaTableExpr, LuaVarExpr, UnaryOperator,
+};
+
+use crate::annotations::{Annotations, Declares, read};
+
+/// How many names may stand for one another in a row.
+const DEPTH: usize = 32;
+
+/// A name, by its place in [`Scope::slots`].
+pub(crate) type SlotId = usize;
+
+/// What a name is given.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum Value {
+    /// Nothing yet.
+    #[default]
+    None,
+    /// A function with these parameters.
+    Function(Vec<String>),
+    /// A table; what is in it is in the name's fields.
+    Table,
+    /// What another name is given.
+    Same(SlotId),
+    /// A number, a string or a boolean, as written.
+    Literal(String),
+    /// Something only running the code tells.
+    Unknown,
+}
+
+/// A name, and all known of it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Slot {
+    pub name: String,
+    /// It as the source writes it, with what it is in.
+    pub written: String,
+    /// Where it is given its value.
+    pub at: usize,
+    /// Whether it is given one, or only used.
+    pub is_declared: bool,
+    pub value: Value,
+    /// Whether it is written after a colon, so called with its table.
+    pub is_method: bool,
+    /// What its comment says.
+    pub said: Option<Annotations>,
+    /// The type its comment declares, by its place in [`Scope::types`].
+    pub ty: Option<usize>,
+    /// The names in it.
+    pub fields: Vec<SlotId>,
+}
+
+/// A type an annotation declares.
+#[derive(Debug, Clone)]
+pub(crate) struct Type {
+    pub said: Annotations,
+    /// The variable it is of, if any.
+    pub slot: Option<SlotId>,
+}
+
+/// A comment of the file.
+#[derive(Debug, Default)]
+struct Noted {
+    start: usize,
+    end: usize,
+    said: Option<Annotations>,
+    types: Vec<usize>,
+    /// Whether it is over or beside some code.
+    is_used: bool,
+}
+
+/// The names of a file.
+#[derive(Debug, Default)]
+pub(crate) struct Scope<'s> {
+    text: &'s str,
+    pub slots: Vec<Slot>,
+    pub types: Vec<Type>,
+    pub globals: Vec<SlotId>,
+    /// What the file returns.
+    pub returned: Option<SlotId>,
+    /// The module `---@meta` names, `Some(None)` if it names none.
+    pub meta: Option<Option<String>>,
+    /// What the first doc comment says, if it is over no code.
+    pub introduction: Option<Annotations>,
+    locals: HashMap<String, SlotId>,
+    comments: Vec<Noted>,
+}
+
+impl<'s> Scope<'s> {
+    /// Reads the statements of `block` and the `comments` of its file, whose
+    /// text is `text`.
+    pub fn read(block: Option<&LuaBlock>, comments: &[LuaComment], text: &'s str) -> Self {
+        let mut scope = Self {
+            text,
+            ..Self::default()
+        };
+        for comment in comments {
+            scope.note(comment);
+        }
+        if let Some(block) = block {
+            scope.block(block);
+            scope.returns(block);
+        }
+        let code = block.and_then(|b| b.get_stats().next());
+        let code = code.map_or(usize::MAX, |stat| start_of(&stat));
+        let first = scope
+            .comments
+            .iter()
+            .find(|c| c.said.is_some() || !c.types.is_empty());
+        scope.introduction = first
+            .filter(|c| !c.is_used && c.start < code)
+            .and_then(|c| c.said.clone());
+        scope
+    }
+
+    fn note(&mut self, comment: &LuaComment) {
+        let range = comment.get_range();
+        let start = usize::from(range.start());
+        let whole = self.text.get(start..range.end().into()).unwrap_or_default();
+        let mut noted = Noted {
+            start,
+            end: start + whole.trim_end().len(),
+            ..Noted::default()
+        };
+        let found = read(comment, self.text);
+        self.meta = self.meta.take().or(found.meta);
+        for said in found.said {
+            if said.declares == Declares::Following {
+                noted.said = Some(said);
+            } else {
+                noted.types.push(self.types.len());
+                self.types.push(Type { said, slot: None });
+            }
+        }
+        self.comments.push(noted);
+    }
+
+    /// The comment right over the code from `start` to `end`, or else the
+    /// doc comment after it on its last line.
+    fn comment_of(&mut self, start: usize, end: usize) -> Option<&Noted> {
+        let above = self.comments.partition_point(|c| c.end <= start);
+        let is_above = |c: &Noted| {
+            let line = self.text[..c.start].rfind('\n').map_or(0, |i| i + 1);
+            let gap = &self.text[c.end..start];
+            is_blank(&self.text[line..c.start]) && is_blank(gap) && gap.matches('\n').count() <= 1
+        };
+        let is_beside = |c: &Noted| {
+            let gap = &self.text[end..c.start];
+            !gap.contains('\n') && is_blank(&gap.replace([',', ';'], " "))
+        };
+        let has_text = |c: &Noted| c.said.is_some() || !c.types.is_empty();
+        let above = above.checked_sub(1).filter(|i| {
+            let comment = &self.comments[*i];
+            has_text(comment) && is_above(comment)
+        });
+        let beside = || {
+            let i = self.comments.partition_point(|c| c.start < end);
+            let found = self.comments.get(i)?;
+            (has_text(found) && is_beside(found)).then_some(i)
+        };
+        let found = above.or_else(beside)?;
+        self.comments[found].is_used = true;
+        self.comments.get(found)
+    }
+
+    fn block(&mut self, block: &LuaBlock) {
+        for stat in block.get_stats() {
+            self.statement(&stat);
+        }
+    }
+
+    /// Reads a block with locals of its own.
+    fn inner_block(&mut self, block: Option<LuaBlock>) {
+        if let Some(block) = block {
+            let locals = self.locals.clone();
+            self.block(&block);
+            self.locals = locals;
+        }
+    }
+
+    fn statement(&mut self, stat: &LuaStat) {
+        let (start, end) = (start_of(stat), end_of(stat));
+        match stat {
+            LuaStat::LocalStat(local) => {
+                let names = local.get_local_name_list();
+                let names: Vec<_> = names.filter_map(|n| n.get_name_token()).collect();
+                let values: Vec<Slot> = local.get_value_exprs().map(|e| self.value(&e)).collect();
+                let mut values = values.into_iter();
+                for (i, name) in names.iter().enumerate() {
+                    let id = self.slot(name.get_name_text(), name.get_name_text());
+                    self.locals.insert(name.get_name_text().to_owned(), id);
+                    let given = values.next().unwrap_or_default();
+                    self.give(id, given, start, (i == 0).then_some(end));
+                }
+            }
+            LuaStat::AssignStat(assign) => {
+                let (names, values) = assign.get_var_and_expr_list();
+                let values: Vec<Slot> = values.iter().map(|e| self.value(e)).collect();
+                let mut values = values.into_iter();
+                for (i, name) in names.iter().enumerate() {
+                    let given = values.next().unwrap_or(Slot {
+                        value: Value::Unknown,
+                        ..Slot::default()
+                    });
+                    if let Some(id) = self.named(name) {
+                        self.give(id, given, start, (i == 0).then_some(end));
+                    }
+                }
+            }
+            LuaStat::FuncStat(function) => {
+                let id = function.get_func_name().and_then(|name| self.named(&name));
+                if let (Some(id), Some(closure)) = (id, function.get_closure()) {
+                    self.give(id, of_closure(&closure), start, Some(end));
+                }
+            }
+            LuaStat::LocalFuncStat(function) => {
+                let name = function.get_local_name().and_then(|n| n.get_name_token());
+                if let (Some(name), Some(closure)) = (name, function.get_closure()) {
+                    let id = self.slot(name.get_name_text(), name.get_name_text());
+                    self.locals.insert(name.get_name_text().to_owned(), id);
+                    self.give(id, of_closure(&closure), start, Some(end));
+                }
+            }
+            LuaStat::IfStat(choice) => {
+                self.inner_block(choice.get_block());
+                for clause in choice.get_all_clause() {
+                    self.inner_block(clause.get_block());
+                }
+            }
+            LuaStat::DoStat(block) => self.inner_block(block.get_block()),
+            _ => {}
+        }
+    }
+
+    /// Reads what `block` returns.
+    fn returns(&mut self, block: &LuaBlock) {
+        let last = block.get_stats().filter_map(|stat| match stat {
+            LuaStat::ReturnStat(stat) => Some(stat),
+            _ => None,
+        });
+        let Some(stat) = last.last() else { return };
+        let Some(value) = stat.get_expr_list().next() else {
+            return;
+        };
+        let given = self.value(&value);
+        let id = self.slot("", "");
+        let (start, end) = (start_of(&stat), end_of(&stat));
+        self.give(id, given, start, Some(end));
+        self.returned = Some(id);
+    }
+
+    fn slot(&mut self, name: &str, written: &str) -> SlotId {
+        self.slots.push(Slot {
+            name: name.to_owned(),
+            written: written.to_owned(),
+            ..Slot::default()
+        });
+        self.slots.len() - 1
+    }
+
+    /// What `id` stands for, if for another name.
+    pub fn follow(&self, id: SlotId) -> SlotId {
+        let mut id = id;
+        for _ in 0..DEPTH {
+            match self.slots[id].value {
+                Value::Same(other) => id = other,
+                _ => break,
+            }
+        }
+        id
+    }
+
+    /// The name `name` stands for, new if there is none yet.
+    fn named(&mut self, name: &LuaVarExpr) -> Option<SlotId> {
+        match name {
+            LuaVarExpr::NameExpr(name) => {
+                let name = name.get_name_text()?;
+                if let Some(id) = self.local_or_global(&name) {
+                    return Some(id);
+                }
+                let id = self.slot(&name, &name);
+                self.globals.push(id);
+                Some(id)
+            }
+            LuaVarExpr::IndexExpr(index) => {
+                let table = match index.get_prefix_expr()? {
+                    LuaExpr::NameExpr(name) => self.named(&LuaVarExpr::NameExpr(name))?,
+                    LuaExpr::IndexExpr(index) => self.named(&LuaVarExpr::IndexExpr(index))?,
+                    _ => return None,
+                };
+                let key = key(&index.get_index_key()?)?;
+                let is_method = index.get_index_token().is_some_and(|t| t.is_colon());
+                let id = self.field(table, &key, &index.get_text());
+                self.slots[id].is_method |= is_method && !self.slots[id].is_declared;
+                Some(id)
+            }
+        }
+    }
+
+    fn local_or_global(&self, name: &str) -> Option<SlotId> {
+        let global = || self.globals.iter().find(|id| self.slots[**id].name == name);
+        self.locals.get(name).or_else(global).copied()
+    }
+
+    /// The name `key` in the table `table`, new if there is none yet.
+    fn field(&mut self, table: SlotId, key: &str, written: &str) -> SlotId {
+        let table = self.follow(table);
+        if let Some(id) = self.field_named(table, key) {
+            return id;
+        }
+        let id = self.slot(key, written);
+        self.slots[table].fields.push(id);
+        id
+    }
+
+    fn field_named(&self, table: SlotId, key: &str) -> Option<SlotId> {
+        let mut fields = self.slots[table].fields.iter();
+        fields.find(|id| self.slots[**id].name == key).copied()
+    }
+
+    /// Gives `id` what `given` is, at `start`. The comment is that of the
+    /// code from there to `end`. Of several values, the first with a comment
+    /// is documented.
+    fn give(&mut self, id: SlotId, given: Slot, start: usize, end: Option<usize>) {
+        let comment = end.and_then(|end| self.comment_of(start, end));
+        let (said, ty) =
+            comment.map_or((None, None), |c| (c.said.clone(), c.types.last().copied()));
+        if let Some(ty) = ty {
+            let declared = &mut self.types[ty];
+            declared.slot = declared.slot.or(Some(id));
+        }
+        let is_itself = matches!(given.value, Value::Same(other) if self.follow(other) == id);
+        let slot = &mut self.slots[id];
+        let is_documented = slot.said.is_some() || slot.ty.is_some();
+        let is_first = !slot.is_declared || matches!(slot.value, Value::None);
+        if is_first || !is_documented && (said.is_some() || ty.is_some()) {
+            slot.at = start;
+            if !is_itself {
+                slot.value = given.value;
+            }
+            slot.is_method = slot.is_method && !slot.is_declared;
+            slot.said = said.or(slot.said.take());
+            slot.ty = ty.or(slot.ty);
+        }
+        slot.is_declared = true;
+        for field in given.fields {
+            let table = self.follow(id);
+            match self.field_named(table, &self.slots[field].name) {
+                None => self.slots[table].fields.push(field),
+                Some(known) if !self.slots[known].is_declared => {
+                    let new = std::mem::take(&mut self.slots[field]);
+                    let fields = std::mem::take(&mut self.slots[known].fields);
+                    self.slots[known] = new;
+                    self.slots[known].fields.extend(fields);
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    /// What `expr` is, as a name without one.
+    fn value(&mut self, expr: &LuaExpr) -> Slot {
+        let of = |value: Value| Slot {
+            value,
+            ..Slot::default()
+        };
+        match expr {
+            LuaExpr::ClosureExpr(closure) => of_closure(closure),
+            LuaExpr::TableExpr(table) => Slot {
+                fields: self.table(table),
+                ..of(Value::Table)
+            },
+            LuaExpr::NameExpr(name) => {
+                let found = name.get_name_text().and_then(|n| self.local_or_global(&n));
+                of(found.map_or(Value::Unknown, Value::Same))
+            }
+            LuaExpr::IndexExpr(_) => {
+                let found = self.known(expr, 0);
+                of(found.map_or(Value::Unknown, Value::Same))
+            }
+            LuaExpr::ParenExpr(inner) => match inner.get_expr() {
+                Some(inner) => self.value(&inner),
+                None => of(Value::Unknown),
+            },
+            // It returns the table it is given.
+            LuaExpr::CallExpr(call) if call.is_setmetatable() => match first_argument(call) {
+                Some(table) => self.value(&table),
+                None => of(Value::Unknown),
+            },
+            // `M or {}`
+            LuaExpr::BinaryExpr(binary) => match binary.get_exprs() {
+                Some((_, right @ (LuaExpr::TableExpr(_) | LuaExpr::ClosureExpr(_))))
+                    if binary.get_op_token().map(|t| t.get_op()) == Some(BinaryOperator::OpOr) =>
+                {
+                    self.value(&right)
+                }
+                _ => of(Value::Unknown),
+            },
+            LuaExpr::LiteralExpr(literal) => match literal.get_literal() {
+                Some(LuaLiteralToken::Nil(_)) => of(Value::None),
+                Some(
+                    LuaLiteralToken::String(_)
+                    | LuaLiteralToken::Number(_)
+                    | LuaLiteralToken::Bool(_),
+                ) => of(literal_text(literal.get_text())),
+                _ => of(Value::Unknown),
+            },
+            LuaExpr::UnaryExpr(unary) => {
+                let is_minus =
+                    unary.get_op_token().map(|t| t.get_op()) == Some(UnaryOperator::OpUnm);
+                match unary.get_expr() {
+                    Some(LuaExpr::LiteralExpr(_)) if is_minus => of(literal_text(unary.get_text())),
+                    _ => of(Value::Unknown),
+                }
+            }
+            _ => of(Value::Unknown),
+        }
+    }
+
+    /// The name `expr` is, if there is one.
+    fn known(&self, expr: &LuaExpr, depth: usize) -> Option<SlotId> {
+        match expr {
+            LuaExpr::NameExpr(name) => self.local_or_global(&name.get_name_text()?),
+            LuaExpr::IndexExpr(index) if depth < DEPTH => {
+                let table = self.known(&index.get_prefix_expr()?, depth + 1)?;
+                self.field_named(self.follow(table), &key(&index.get_index_key()?)?)
+            }
+            _ => None,
+        }
+    }
+
+    /// The names in the table `table`.
+    fn table(&mut self, table: &LuaTableExpr) -> Vec<SlotId> {
+        let mut out = Vec::new();
+        for field in table.get_fields() {
+            let name = field.get_field_key().filter(|_| field.is_assign_field());
+            let Some(name) = name.as_ref().and_then(key) else {
+                continue;
+            };
+            let Some(value) = field.get_value_expr() else {
+                continue;
+            };
+            let given = self.value(&value);
+            let id = self.slot(&name, &name);
+            self.give(id, given, start_of(&field), Some(end_of(&field)));
+            out.push(id);
+        }
+        out
+    }
+}
+
+fn is_blank(text: &str) -> bool {
+    text.trim().is_empty()
+}
+
+fn literal_text(text: String) -> Value {
+    if text.contains('\n') {
+        Value::Unknown
+    } else {
+        Value::Literal(text)
+    }
+}
+
+/// Where the code of `node` starts, after a comment in it.
+fn start_of(node: &impl LuaAstNode) -> usize {
+    let tokens = node.syntax().children_with_tokens();
+    let code = tokens.into_iter().find(|child| {
+        let is_comment = child
+            .as_node()
+            .is_some_and(|n| LuaComment::can_cast(n.kind().into()));
+        let is_space = child.as_token().is_some_and(|t| t.text().trim().is_empty());
+        !is_comment && !is_space
+    });
+    let start = code.map_or_else(|| node.get_range().start(), |c| c.text_range().start());
+    start.into()
+}
+
+fn end_of(node: &impl LuaAstNode) -> usize {
+    node.get_range().end().into()
+}
+
+fn of_closure(closure: &LuaClosureExpr) -> Slot {
+    let params = closure.get_params_list();
+    let params = params.iter().flat_map(|p| p.get_params());
+    let names = params.filter_map(|p| {
+        if p.is_dots() {
+            return Some("...".to_owned());
+        }
+        p.get_name_token().map(|n| n.get_name_text().to_owned())
+    });
+    Slot {
+        value: Value::Function(names.collect()),
+        ..Slot::default()
+    }
+}
+
+fn first_argument(call: &LuaCallExpr) -> Option<LuaExpr> {
+    call.get_args_list()?.get_args().next()
+}
+
+/// The name `key` is, if it is one.
+fn key(key: &LuaIndexKey) -> Option<String> {
+    let name = match key {
+        LuaIndexKey::Name(name) => name.get_name_text().to_owned(),
+        LuaIndexKey::String(name) => name.get_value(),
+        _ => return None,
+    };
+    let is_name = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+    Some(if is_name { name } else { format!("[{name:?}]") })
+}
