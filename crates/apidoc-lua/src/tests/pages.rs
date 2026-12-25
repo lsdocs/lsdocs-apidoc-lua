@@ -65,7 +65,7 @@ fn declared_syntax(
 
 /// Runs the plugin with `settings` over `files` and the Markdown page
 /// `page`.
-async fn build_with(files: &[(&str, &str)], settings: Value, page: &str) -> TestRun {
+pub(super) async fn build_with(files: &[(&str, &str)], settings: Value, page: &str) -> TestRun {
     let dir = project("p", files);
     let plugin = plugin();
     let init = Setup::with_settings(
@@ -95,7 +95,7 @@ async fn build(page: &str) -> TestRun {
 }
 
 /// What is wrong on any page, or with the project.
-fn wrong(out: &TestRun) -> Vec<String> {
+pub(super) fn wrong(out: &TestRun) -> Vec<String> {
     let of_pages = out.documents.iter().flat_map(|(_, found)| found);
     let all = of_pages.chain(&out.project_diagnostics);
     all.map(|d| d.message.clone()).collect()
@@ -115,7 +115,7 @@ fn text(out: &TestRun) -> String {
 }
 
 /// All of the first page, with the signatures.
-fn whole(out: &TestRun) -> String {
+pub(super) fn whole(out: &TestRun) -> String {
     let page = serde_json::to_string_pretty(&out.documents[0].0).unwrap();
     page.replace("\\\"", "\"")
 }

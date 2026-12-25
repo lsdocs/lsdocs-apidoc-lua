@@ -10,6 +10,7 @@ use lsdocs_plugin_sdk::protocol::Diagnostic;
 
 use crate::files::{self, LuaFile};
 use crate::items::{Builder, Placed, in_order, merge, take_docs};
+use crate::links::{self, Targets};
 use crate::problem;
 use crate::scope::Scope;
 
@@ -261,6 +262,7 @@ fn put_together(mut read: Vec<Module>) -> Vec<Item> {
             None => out.push(item),
         }
     }
+    let merged = links::merged(more.iter(), &modules);
     for mut item in more {
         if modules.contains(&item.path) && is_class(&item) {
             for member in &mut item.members {
@@ -275,6 +277,14 @@ fn put_together(mut read: Vec<Module>) -> Vec<Item> {
         }
     }
     settle(&mut out);
+    let targets = Targets {
+        types: &types,
+        path_of: &|name| path_of(name, &classes, &modules),
+        merged: &merged,
+    };
+    for item in &mut out {
+        targets.link(item, &[]);
+    }
     out
 }
 

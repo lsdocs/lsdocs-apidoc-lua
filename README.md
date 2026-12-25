@@ -186,10 +186,17 @@ command = ["lsdocs-apidoc-lua", "run-plugin"]
 It has no commands; `--version` prints the plugin's version and protocol
 version. It needs nothing besides itself at run time.
 
+## Types in signatures
+
+The types a signature names are links to where they are documented. A type
+that is not documented stays text, unless an inventory ext-ref reads has it.
+Type parameters are not links, nor are Lua's own types, such as `string`,
+unless a file of the project declares them. Types under "Operators" and in a
+field's key (`[Mode]`) stay text.
+
 ## Known limitations
 
 - Types are what the annotations say: none are inferred from the code.
-- The names in signatures are not links yet.
 - What a function adds to a table when it runs (`self.side = side` in a
   constructor) is not seen: a `---@field` documents it.
 - A module that returns a function, or what a call makes, has only its own

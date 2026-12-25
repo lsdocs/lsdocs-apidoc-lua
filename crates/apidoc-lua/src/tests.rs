@@ -2,6 +2,7 @@
 
 mod annotations;
 mod classes;
+mod links;
 mod members;
 mod modules;
 mod pages;

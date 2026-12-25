@@ -9,9 +9,12 @@ use emmylua_parser::{
     LuaDocTag, LuaDocType, LuaDocTypeList, LuaKind, LuaSyntaxKind, LuaSyntaxNode, LuaTokenKind,
     VisibilityKind,
 };
+use lsdocs_apidoc::marks::{mark, plain};
 use lsdocs_apidoc::{
     DocNode, DocSpan, Param, ParamKind, RecordedNode, Signature, Visibility, placeholder,
 };
+
+use crate::links::marked;
 
 /// The text of a doc comment.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -243,7 +246,8 @@ fn dedent<'s>(lines: &[Line<'s>]) -> Vec<Line<'s>> {
 impl DocText {
     /// Adds `text`, which is not in the source.
     fn add(&mut self, text: &str) {
-        self.text.push_str(text);
+        // Only signatures link the types in them.
+        self.text.push_str(&plain(text));
     }
 
     /// Adds `lines`, those after the first indented by `indent`.
@@ -582,7 +586,8 @@ fn values<'s>(node: &LuaSyntaxNode) -> Vec<Value<'s>> {
     out
 }
 
-/// A type, or part of an annotation, as written, on one line.
+/// A type, or part of an annotation, as written, on one line. The names of
+/// types in it are marked, for signatures to have links there.
 pub(crate) fn text_of(node: &LuaSyntaxNode) -> String {
     let mut out = String::new();
     write(node, &mut out, &mut None);
@@ -628,6 +633,8 @@ fn write(node: &LuaSyntaxNode, out: &mut String, gap: &mut Option<bool>) {
             LuaTokenKind::TkWhitespace => *gap = gap.or(Some(false)),
             LuaTokenKind::TkEndOfLine | LuaTokenKind::TkDocContinue => *gap = Some(true),
             _ => {
+                let is_type = node.kind() == LuaKind::Syntax(LuaSyntaxKind::TypeName)
+                    && token.kind() == LuaKind::Token(LuaTokenKind::TkName);
                 let text = token.text();
                 let new_line = gap.take();
                 let joined = new_line == Some(true)
@@ -635,7 +642,11 @@ fn write(node: &LuaSyntaxNode, out: &mut String, gap: &mut Option<bool>) {
                 if new_line.is_some() && !out.is_empty() && !joined {
                     out.push(' ');
                 }
-                out.push_str(text);
+                if is_type {
+                    out.push_str(&marked(text, node));
+                } else {
+                    out.push_str(text);
+                }
             }
         }
     }
@@ -1076,7 +1087,9 @@ impl<'s> Reading<'s> {
                     let signature = signature_of(&function);
                     match &said.declares {
                         // What calling the class gives.
-                        Declares::Class(name) => said.operators.push(call(name, &signature)),
+                        Declares::Class(name) => {
+                            said.operators.push(plain(&call(name, &signature)));
+                        }
                         _ => said.overloads.push(signature),
                     }
                 }
@@ -1087,7 +1100,7 @@ impl<'s> Reading<'s> {
                 let returns = op.get_return_type().map(|t| text_of(t.syntax()));
                 let class = said.declares.name().unwrap_or_default();
                 let shown = operator(class, &name, &params.unwrap_or_default(), returns);
-                said.operators.push(shown);
+                said.operators.push(plain(&shown));
             }
             LuaDocTag::Visibility(vis) => {
                 let kind = vis.get_visibility_token().and_then(|t| t.get_visibility());
@@ -1124,7 +1137,13 @@ impl<'s> Reading<'s> {
                 let own = tag.written.cut("@vararg ".len()).trimmed();
                 let end = own.text.find(' ').unwrap_or(own.text.len());
                 let mut param = param("...", false, None);
-                param.ty = Some(own.text[..end].to_owned());
+                let ty = &own.text[..end];
+                let is_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.');
+                param.ty = Some(if ty.chars().all(is_name) {
+                    mark(ty, ty)
+                } else {
+                    ty.to_owned()
+                });
                 said.params.push(param);
                 said.params_at.push(tag.at);
                 let own = unmarked(own.cut(end).trimmed());
@@ -1180,7 +1199,7 @@ fn field_of(
         LuaDocFieldKey::Name(name) => name.get_name_text().to_owned(),
         LuaDocFieldKey::String(key) => format!("[{}]", key.syntax().text()),
         LuaDocFieldKey::Integer(key) => format!("[{}]", key.syntax().text()),
-        LuaDocFieldKey::Type(key) => format!("[{}]", text_of(key.syntax())),
+        LuaDocFieldKey::Type(key) => format!("[{}]", plain(&text_of(key.syntax()))),
     };
     // The last type is the field's; the first may be the key's.
     let types = field.syntax().children().filter_map(LuaDocType::cast);
