@@ -498,6 +498,23 @@ fn what_is_no_fence() {
     );
 }
 
+/// An overload of a method names `self`, which the colon says already.
+#[test]
+fn self_in_an_overload() {
+    let items = module(
+        "---@class A\nlocal A = {}\n---@param x string\n---@overload fun(self: A, n: integer)\n\
+         ---@overload fun(n: boolean)\nfunction A:f(x) end\n\
+         ---@overload fun(self: A, n: integer)\nfunction A.g(self) end\nreturn A\n",
+    );
+    let shown = |path: &str| {
+        let of = |i: &Item| i.signature.iter().map(|s| s.params.len()).sum::<usize>();
+        let item = find(&items, path);
+        item.overloads.iter().map(of).collect::<Vec<_>>()
+    };
+    assert_eq!(shown("A.f"), [1, 1, 1]);
+    assert_eq!(shown("A.g"), [1, 2]);
+}
+
 /// Files made by tools may be large.
 #[test]
 fn large_files() {
