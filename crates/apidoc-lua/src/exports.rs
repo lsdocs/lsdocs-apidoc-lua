@@ -13,6 +13,9 @@ use crate::items::{REEXPORT, take_docs};
 
 type Path = Vec<String>;
 
+/// How many names may lead from one to another.
+const STEPS: usize = 64;
+
 /// What is at a path.
 struct Entry {
     kind: ItemKind,
@@ -79,8 +82,14 @@ impl Moves {
         for i in 0..moves.exports.len() {
             let path = moves.exports[i].path.clone();
             let of = moves.exports[i].target.take();
+            let is_it = moves.entries.get(&path).is_some_and(|e| e.of.is_none());
             let mut seen = HashSet::from([path]);
-            let target = of.and_then(|of| moves.chase(&of, returned, &mut seen).ok().flatten());
+            let mut chase = |of| moves.chase(&of, returned, &mut seen).ok().flatten();
+            let target = match of {
+                // The type that has this very name.
+                Some(of) if is_it && of == moves.exports[i].path => Some(of),
+                of => of.and_then(&mut chase),
+            };
             moves.exports[i].target = target;
         }
         moves.decide();
@@ -124,7 +133,8 @@ impl Moves {
         returned: &HashMap<Path, Path>,
         seen: &mut HashSet<Path>,
     ) -> Result<Option<Path>, ()> {
-        if !seen.insert(path.clone()) {
+        // They may do so by ever longer paths.
+        if !seen.insert(path.clone()) || seen.len() > STEPS {
             return Err(());
         }
         if let Some(ty) = returned.get(path) {
@@ -162,8 +172,7 @@ impl Moves {
         });
         // Modules and types first: what is in one is documented there.
         while self.move_all(&order, &ItemKind::is_module) || self.move_all(&order, &is_type) {}
-        let is_value = |kind: &ItemKind| matches!(kind, ItemKind::Function | ItemKind::Variable);
-        self.move_all(&order, &is_value);
+        self.move_all(&order, &|_| true);
     }
 
     /// Moves those that are exported and `wanted`. Whether there are any.
@@ -177,7 +186,11 @@ impl Moves {
             if !export.is_open || !self.shown.contains(&export.module) || self.is_shown(target) {
                 continue;
             }
-            let Some(entry) = self.entries.get(target).filter(|e| wanted(&e.kind)) else {
+            let Some(entry) = self
+                .entries
+                .get(target)
+                .filter(|e| e.of.is_none() && wanted(&e.kind))
+            else {
                 continue;
             };
             // Private by more than its name.
@@ -187,16 +200,16 @@ impl Moves {
                 continue;
             }
             let by = self.path_of(&export.path);
-            let is_apart = |path: &Path| !target.starts_with(path);
-            let to = if is_type(&entry.kind) && is_apart(&self.modules[entry.module]) {
-                target.clone()
-            } else {
-                by.clone()
-            };
-            let is_taken = self.entries.get(&to).is_some_and(|e| e.rank() == 2) && to != *target;
+            let is_taken = by != *target && self.entries.get(&by).is_some_and(|e| e.rank() == 2);
             if entry.kind.is_module() && is_taken {
                 continue;
             }
+            let is_apart = is_taken || !target.starts_with(&self.modules[entry.module]);
+            let to = if is_type(&entry.kind) && is_apart {
+                target.clone()
+            } else {
+                by
+            };
             if entry.kind.is_module() {
                 self.shown.insert(entry.module);
             }
@@ -209,7 +222,15 @@ impl Moves {
     /// Whether the item at `path` is public, there or where it goes.
     fn is_shown(&self, path: &Path) -> bool {
         let is_open = |e: &Entry| e.is_open && self.shown.contains(&e.module);
-        self.entries.get(path).is_some_and(is_open) || self.step(path).is_some()
+        let is_public = |path: &[String]| {
+            let entry = self.entries.get(path);
+            entry.is_none_or(|e| e.visibility == Visibility::Public)
+        };
+        self.entries.get(path).is_some_and(is_open)
+            || self.step(path).is_some_and(|(len, _)| {
+                // And so is what it is in there.
+                (len + 1..=path.len()).all(|len| is_public(&path[..len]))
+            })
     }
 
     /// The part of `path` that goes elsewhere, and where to.
@@ -284,7 +305,10 @@ impl Moves {
     /// Takes what is documented elsewhere out of `item`, and leaves its name
     /// there.
     fn take<'m>(&'m self, item: &mut Item, arriving: &mut Arriving<'m>) {
-        for mut member in std::mem::take(&mut item.members) {
+        let members = std::mem::take(&mut item.members);
+        let names = members.iter().filter(|m| m.reexport_of.is_some());
+        let names: HashSet<Path> = names.map(|m| m.path.clone()).collect();
+        for mut member in members {
             self.take(&mut member, arriving);
             let kind = self.entries.get(&member.path).map(|e| &e.kind);
             let is_it = kind == Some(&member.kind) && member.reexport_of.is_none();
@@ -293,12 +317,17 @@ impl Moves {
                 item.members.push(member);
                 continue;
             };
-            if *to != member.path {
+            if *to != member.path && !names.contains(&member.path) {
                 item.members.push(name_for(&member, to));
             }
             let from = member.path.clone();
             rebase(&mut member, &from, to);
             member.visibility = Visibility::Public;
+            // In a module, whatever it was in.
+            if matches!(member.kind, ItemKind::Field | ItemKind::Variant) {
+                member.kind = ItemKind::Variable;
+                member.construct = None;
+            }
             arriving.items.insert(by, member);
         }
     }
@@ -327,13 +356,32 @@ impl Moves {
             }
             if let Some(mut new) = arriving.items.remove(&member.path) {
                 let is_type = is_type(&new.kind);
-                if !is_type && member.docs.is_some() {
-                    take_docs(&mut new, &mut member);
+                // What the module adds to it.
+                for mut own in std::mem::take(&mut member.members) {
+                    rebase(&mut own, &member.path, &new.path);
+                    if new.members.iter().all(|m| m.path != own.path) {
+                        new.members.push(own);
+                    }
+                }
+                if !is_type {
+                    if member.docs.is_some() {
+                        take_docs(&mut new, &mut member);
+                    }
+                    new.extra.append(&mut member.extra);
+                    new.sections.append(&mut member.sections);
                 }
                 item.members.push(new);
                 if !is_type {
                     continue;
                 }
+            }
+            if !member.members.is_empty() {
+                // More than a name.
+                member.kind = ItemKind::Variable;
+                member.signature = None;
+                member.reexport_of = None;
+                item.members.push(member);
+                continue;
             }
             if is_moved {
                 let path = self.path_of(&member.path);
@@ -380,6 +428,10 @@ fn is_type(kind: &ItemKind) -> bool {
 fn rebase(item: &mut Item, from: &Path, to: &Path) {
     if let Some(rest) = item.path.strip_prefix(&from[..]) {
         item.path = to.iter().chain(rest).cloned().collect();
+        if let Some(of) = item.reexport_of.clone() {
+            let path = item.path.clone();
+            lead_to(item, &path, &of);
+        }
     }
     for inner in item.members.iter_mut().chain(&mut item.overloads) {
         rebase(inner, from, to);

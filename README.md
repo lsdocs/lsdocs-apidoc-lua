@@ -54,8 +54,8 @@ return M
   module's name: `shapes.area`. Of a `---@meta` file they are its globals too,
   by their own names.
 - **What a module takes from another one** (`area = require("shapes.impl").area`,
-  or a whole module) is a link to it. If that is in a private file, it is
-  documented by the name it is taken as: a function of `shapes/_impl.lua` is
+  or a whole module) is a link to it. If that is private by its name, or its
+  file is, it is documented by the name it is taken as: a function of `shapes/_impl.lua` is
   `shapes.area`. Of several such names, that of the module with the shortest
   path is taken, and the others are links. If the other module is not
   documented, only the name is known.
@@ -143,8 +143,8 @@ groups = { helpers = ["shapes.to*"] }
   `sphinx` is written in reStructuredText, `doxygen` and `jsdoc` in
   Markdown, and the others in the markup set. Signatures, fields and
   operators come from the annotations whatever the preset, but only `jsdoc`,
-  the default, and `doxygen` read the other tags: with the others, `@see` and
-  the like are shown as text.
+  the default, and `doxygen` read the text in them: with the others, the lines
+  of `@param` and the like are shown as text too.
 
 The setting `auto_directive_defaults` gives them another default:
 

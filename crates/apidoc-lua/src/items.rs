@@ -230,14 +230,24 @@ impl<'a> Builder<'a> {
             return Some(self.elsewhere(slot, path, module_path(name)));
         }
         // With parameters or a type of its own it is documented here.
+        let own = slot.said.as_ref().or(of.said.as_ref());
         let is_typed = |said: &Annotations| said.is_callable() || said.ty.is_some();
         if let Value::Member(module, names) = &of.value
             && within == In::Module
-            && !slot.said.as_ref().is_some_and(is_typed)
+            && !own.is_some_and(is_typed)
         {
             let mut name = module_path(module);
             name.extend_from_slice(names);
-            return Some(self.elsewhere(slot, path, name));
+            let (at, mut item) = self.elsewhere(slot, path, name);
+            if slot.said.is_none()
+                && let Some(said) = own
+            {
+                self.describe(&mut item, said);
+            }
+            // What is added to it here.
+            let members = self.members(scope.follow(id), &item.path, In::Table);
+            item.members = in_order(members);
+            return Some((at, item));
         }
         // Its own comment, or that of what it stands for.
         let origin = if slot.said.is_some() { slot } else { of };
@@ -506,7 +516,7 @@ pub(crate) fn merge(known: &mut Item, mut other: Item) {
     if is_better && !holds_others(known) {
         std::mem::swap(known, &mut other);
     }
-    if !is_documented(known) {
+    if !is_documented(known) && is_documented(&other) {
         take_docs(known, &mut other);
     }
     known.merged_docs.extend(other.docs);
