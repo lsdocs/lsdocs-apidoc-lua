@@ -5,7 +5,8 @@ use std::collections::HashMap;
 
 use emmylua_parser::{
     BinaryOperator, LuaAstNode, LuaBlock, LuaCallExpr, LuaClosureExpr, LuaComment, LuaExpr,
-    LuaIndexKey, LuaLiteralToken, LuaStat, LuaTableExpr, LuaVarExpr, UnaryOperator,
+    LuaIndexExpr, LuaIndexKey, LuaKind, LuaLiteralExpr, LuaLiteralToken, LuaStat, LuaSyntaxNode,
+    LuaTableExpr, LuaTokenKind, LuaVarExpr, UnaryOperator,
 };
 
 use crate::annotations::{Annotations, Declares, read};
@@ -274,7 +275,8 @@ impl<'s> Scope<'s> {
 
     /// Finds what the file of `block` returns when a mistake hides it: a
     /// `return` at its end is then in the function or the table that is not
-    /// closed. Without one it is the first table with names in it.
+    /// closed, or in no code at all. If the file does not end in one, it is
+    /// the first table with documented names in it, or else with names.
     fn recover(&mut self, block: &LuaBlock) {
         let returns = block
             .descendants::<LuaStat>()
@@ -299,15 +301,32 @@ impl<'s> Scope<'s> {
             }
             let is_table = |id| matches!(self.slots[self.follow(id)].value, Value::Table);
             self.returned = self.returned.filter(|id| is_table(*id));
+            return;
         }
-        if self.returned.is_none() {
-            let mut locals: Vec<SlotId> = self.locals.values().copied().collect();
-            locals.sort_unstable();
-            self.returned = locals.into_iter().find(|id| {
-                let slot = &self.slots[*id];
-                slot.ty.is_none() && !slot.fields.is_empty()
+        let holds_names = |id: &SlotId| {
+            let slot = &self.slots[*id];
+            slot.ty.is_none() && !slot.fields.is_empty()
+        };
+        if let Some(written) = last_return(self.text) {
+            let found = self.local_or_global(written);
+            self.returned = found.filter(|id| {
+                let of = self.follow(*id);
+                matches!(self.slots[of].value, Value::Table) || !self.slots[of].fields.is_empty()
             });
+            return;
         }
+        let mut locals: Vec<SlotId> = self.locals.values().copied().collect();
+        locals.sort_unstable();
+        locals.retain(holds_names);
+        let is_documented = |id: &&SlotId| {
+            let mut fields = self.slots[**id].fields.iter();
+            fields.any(|field| self.slots[*field].said.is_some())
+        };
+        self.returned = locals
+            .iter()
+            .find(is_documented)
+            .or(locals.first())
+            .copied();
     }
 
     fn slot(&mut self, name: &str, written: &str) -> SlotId {
@@ -351,7 +370,7 @@ impl<'s> Scope<'s> {
                     LuaExpr::IndexExpr(index) => self.named(&LuaVarExpr::IndexExpr(index))?,
                     _ => return None,
                 };
-                let key = key(&index.get_index_key()?)?;
+                let key = index_key(index)?;
                 let is_method = index.get_index_token().is_some_and(|t| t.is_colon());
                 let id = self.field(table, &key, &index.get_text());
                 if !self.slots[id].is_declared && self.slots[id].at == 0 {
@@ -508,7 +527,7 @@ impl<'s> Scope<'s> {
             LuaExpr::NameExpr(name) => self.local_or_global(&name.get_name_text()?),
             LuaExpr::IndexExpr(index) if depth < DEPTH => {
                 let table = self.known(&index.get_prefix_expr()?, depth + 1)?;
-                self.field_named(self.follow(table), &key(&index.get_index_key()?)?)
+                self.field_named(self.follow(table), &index_key(index)?)
             }
             _ => None,
         }
@@ -518,8 +537,12 @@ impl<'s> Scope<'s> {
     fn table(&mut self, table: &LuaTableExpr) -> Vec<SlotId> {
         let mut out = Vec::new();
         for field in table.get_fields() {
-            let name = field.get_field_key().filter(|_| field.is_assign_field());
-            let Some(name) = name.as_ref().and_then(key) else {
+            let name = match commented_key(field.syntax()) {
+                Some(name) => name,
+                None if field.is_assign_field() => field.get_field_key().as_ref().and_then(key),
+                None => None,
+            };
+            let Some(name) = name else {
                 continue;
             };
             let Some(value) = field.get_value_expr() else {
@@ -532,6 +555,17 @@ impl<'s> Scope<'s> {
         }
         out
     }
+}
+
+/// What is after the `return` that the last line of `text` with code is, if
+/// it is one.
+fn last_return(text: &str) -> Option<&str> {
+    let code = |line: &'_ str| line.split("--").next().map_or(0, str::len);
+    let lines = text.lines().map(|line| line[..code(line)].trim());
+    let last = lines.rev().find(|line| !line.is_empty())?;
+    let value = last.strip_prefix("return")?;
+    let is_other_name = value.starts_with(|c: char| c.is_alphanumeric() || c == '_');
+    (!is_other_name).then(|| value.trim_end_matches(';').trim())
 }
 
 fn is_blank(text: &str) -> bool {
@@ -583,13 +617,42 @@ fn first_argument(call: &LuaCallExpr) -> Option<LuaExpr> {
     call.get_args_list()?.get_args().next()
 }
 
+/// The name after the last dot or in the last brackets of `index`.
+fn index_key(index: &LuaIndexExpr) -> Option<String> {
+    match commented_key(index.syntax()) {
+        Some(name) => name,
+        None => key(&index.get_index_key()?),
+    }
+}
+
+/// The name in the brackets of `node` if a comment is before it there:
+/// the parser fails on that.
+fn commented_key(node: &LuaSyntaxNode) -> Option<Option<String>> {
+    let children = node.children_with_tokens();
+    let mut within = children
+        .skip_while(|child| child.kind() != LuaKind::Token(LuaTokenKind::TkLeftBracket))
+        .filter_map(|child| child.into_node());
+    let is_comment = |node: &LuaSyntaxNode| LuaComment::can_cast(node.kind().into());
+    within.next().filter(is_comment)?;
+    let found = within.find(|node| !is_comment(node));
+    let literal = found.and_then(LuaLiteralExpr::cast);
+    Some(match literal.and_then(|l| l.get_literal()) {
+        Some(LuaLiteralToken::String(name)) => named_by(name.get_value()),
+        _ => None,
+    })
+}
+
 /// The name `key` is, if it is one.
 fn key(key: &LuaIndexKey) -> Option<String> {
-    let name = match key {
-        LuaIndexKey::Name(name) => name.get_name_text().to_owned(),
-        LuaIndexKey::String(name) => name.get_value(),
-        _ => return None,
-    };
+    match key {
+        LuaIndexKey::Name(name) => named_by(name.get_name_text().to_owned()),
+        LuaIndexKey::String(name) => named_by(name.get_value()),
+        _ => None,
+    }
+}
+
+/// `name` as a part of a path.
+fn named_by(name: String) -> Option<String> {
     let is_name = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
     Some(if is_name { name } else { format!("[{name:?}]") })
 }

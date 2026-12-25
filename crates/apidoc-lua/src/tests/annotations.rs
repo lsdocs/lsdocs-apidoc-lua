@@ -2,7 +2,8 @@
 //! that comes from, and the facts of its annotations.
 
 use emmylua_parser::{LuaAstNode, LuaComment, LuaParser, ParserConfig};
-use lsdocs_apidoc::{DocNode, Param, ParamKind, Visibility, placeholder};
+use lsdocs_apidoc::marks::plain;
+use lsdocs_apidoc::{DocNode, Param, ParamKind, Signature, Visibility, placeholder};
 
 use crate::annotations::{Annotations, Declares, read};
 
@@ -11,7 +12,27 @@ fn all(source: &str) -> Vec<Annotations> {
     let tree = LuaParser::parse(source, ParserConfig::default());
     let root = tree.get_red_root();
     let comments = root.descendants().filter_map(LuaComment::cast);
-    comments.flat_map(|c| read(&c, source).said).collect()
+    let said = comments.flat_map(|c| read(&c, source).said);
+    said.map(without_marks).collect()
+}
+
+/// `said` without the marks of the names of types.
+fn without_marks(mut said: Annotations) -> Annotations {
+    let clean = |text: &mut String| *text = plain(text);
+    let clean_signature = |signature: &mut Signature| {
+        signature.generics.iter_mut().for_each(clean);
+        signature.returns.iter_mut().for_each(clean);
+        let types = signature.params.iter_mut().flat_map(|p| &mut p.ty);
+        types.for_each(clean);
+    };
+    let types = said.params.iter_mut().flat_map(|p| &mut p.ty);
+    types.chain(&mut said.ty).for_each(clean);
+    said.returns.iter_mut().for_each(clean);
+    said.generics.iter_mut().for_each(clean);
+    said.bases.iter_mut().for_each(clean);
+    said.fields.iter_mut().for_each(|f| clean(&mut f.ty));
+    said.overloads.iter_mut().for_each(clean_signature);
+    said
 }
 
 fn one(source: &str) -> Annotations {

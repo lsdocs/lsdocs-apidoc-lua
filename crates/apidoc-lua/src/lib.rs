@@ -9,6 +9,7 @@ mod annotations;
 mod extract;
 mod files;
 mod items;
+mod links;
 mod scope;
 mod signature;
 #[cfg(test)]
@@ -96,7 +97,7 @@ impl Language for Lua {
     }
 
     fn cache_key(&self) -> String {
-        "1".to_owned()
+        "2".to_owned()
     }
 
     fn signature(&self, item: &Item) -> String {
