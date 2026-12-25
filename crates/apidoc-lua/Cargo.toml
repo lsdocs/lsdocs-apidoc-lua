@@ -1,0 +1,29 @@
+[package]
+name = "lsdocs-apidoc-lua"
+description = "First-party plugin documenting Lua APIs from their source code."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+# The wheel's pyproject.toml (PyPI's lsdocs-apidoc-lua) stays out of the crate.
+exclude = ["pyproject.toml"]
+
+[lints]
+workspace = true
+
+[dependencies]
+lsdocs-apidoc.workspace = true
+lsdocs-apidoc-plugin.workspace = true
+lsdocs-plugin-sdk.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+lsdocs-parser-rst.workspace = true
+lsdocs-parser-markdown.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+# `cargo binstall lsdocs-apidoc-lua` installs the `lsdocs-apidoc-lua`
+# executable from the `lsdocs-apidoc-lua/v<version>` release (tag.yml).
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/{ name }/v{ version }/{ name }-{ target }{ archive-suffix }"
