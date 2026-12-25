@@ -290,11 +290,11 @@ fn aliases_and_enums() {
         "@param how More.\n\n- ``\"r\"``: Read.\n- ``\"w\"``: Write."
     );
     assert_eq!(read.params[0].ty.as_deref(), Some("string | \"r\" | \"w\""));
-    let read = one("---@return string how\n---| \"a # b\" # Read.\n---|> \"w\"\n");
+    let read = one("---@return string mode\n---| \"a # b\" # Read.\n---|> \"w\"\n");
     assert_eq!(read.returns, ["string | \"a # b\" | \"w\""]);
     assert_eq!(
         read.docs.text,
-        "@returns ``how``\n\n- ``\"a # b\"``: Read.\n- ``\"w\"``"
+        "@returns ``mode``\n\n- ``\"a # b\"``: Read.\n- ``\"w\"``"
     );
     let read = one("---@class A\n---@field how\n---| \"r\" # Read.\n---| \"w\"\n--- More.\n");
     assert_eq!(

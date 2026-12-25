@@ -4,6 +4,7 @@ mod annotations;
 mod classes;
 mod members;
 mod modules;
+mod pages;
 
 use std::path::PathBuf;
 

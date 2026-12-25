@@ -1,6 +1,6 @@
 //! Lua source to API items, statically (no code runs).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use emmylua_parser::{LuaAstNode, LuaComment, LuaLanguageLevel, LuaParser, ParserConfig};
@@ -105,6 +105,8 @@ struct Module {
     members: Vec<Placed>,
     /// The types it declares, each at a path of its name alone.
     types: Vec<Placed>,
+    /// The type it returns, if that is all it returns.
+    returned: Option<String>,
 }
 
 /// The module `file` is, its text being `text`.
@@ -148,10 +150,12 @@ fn module(
             .iter()
             .map(|(at, message)| source.problem(*at, message)),
     );
+    let returned = scope.returned_type().map(str::to_owned);
     Module {
         item,
         members,
         types,
+        returned,
     }
 }
 
@@ -163,6 +167,15 @@ fn put_together(mut read: Vec<Module>) -> Vec<Item> {
     let types = read.iter().flat_map(|m| &m.types);
     let classes: HashSet<String> = types
         .filter(|(_, item)| is_class(item))
+        .map(|(_, item)| item.path[0].clone())
+        .collect();
+    let returned: HashMap<Vec<String>, String> = read
+        .iter()
+        .filter_map(|m| Some((m.item.path.clone(), m.returned.clone()?)))
+        .collect();
+    let types: HashSet<String> = read
+        .iter()
+        .flat_map(|m| &m.types)
         .map(|(_, item)| item.path[0].clone())
         .collect();
     // Classes that are modules, and more of a type declared before.
@@ -182,15 +195,36 @@ fn put_together(mut read: Vec<Module>) -> Vec<Item> {
         // Those in a class of the same file are its members.
         own.sort_by_key(|(at, item)| (std::cmp::Reverse(item.path.len()), *at));
         let mut left: Vec<Placed> = Vec::new();
-        for i in 0..own.len() {
-            let (at, item) = own[i].clone();
+        for (at, item) in own {
             let item = own_members(item, &mut left);
             left.push((at, item));
         }
         module.members.extend(left);
         // A field that is another module is that.
-        let is_new = |(_, item): &Placed| !modules.contains(&item.path);
-        module.members.retain(is_new);
+        module
+            .members
+            .retain(|(_, item)| !modules.contains(&item.path));
+        for (_, item) in &mut module.members {
+            let Some(of) = item.reexport_of.take() else {
+                continue;
+            };
+            let name = match of.as_slice() {
+                [name] if types.contains(name) => Some(name),
+                _ => returned.get(&of),
+            };
+            item.reexport_of = match name {
+                Some(name) => Some(path_of(name, &classes, &modules)),
+                None => modules.contains(&of).then_some(of),
+            };
+            if item.reexport_of.is_none() {
+                // Of a module that is not documented only the name is known.
+                item.kind = ItemKind::Variable;
+                item.signature = None;
+            }
+        }
+        module
+            .members
+            .retain(|(_, item)| item.reexport_of.as_ref() != Some(&item.path));
     }
     let mut out: Vec<Item> = Vec::new();
     for module in read {

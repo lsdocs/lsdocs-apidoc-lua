@@ -30,6 +30,8 @@ pub(crate) enum Value {
     Same(SlotId),
     /// A number, a string or a boolean, as written.
     Literal(String),
+    /// The module of this name.
+    Module(String),
     /// Something only running the code tells.
     Unknown,
 }
@@ -116,6 +118,14 @@ impl<'s> Scope<'s> {
             .filter(|c| !c.is_used && c.start < code)
             .and_then(|c| c.said.clone());
         scope
+    }
+
+    /// The name of the type of what the file returns.
+    pub fn returned_type(&self) -> Option<&str> {
+        let returned = self.returned?;
+        let slots = [returned, self.follow(returned)];
+        let ty = slots.iter().find_map(|id| self.slots[*id].ty)?;
+        self.types[ty].said.declares.name()
     }
 
     fn note(&mut self, comment: &LuaComment) {
@@ -391,6 +401,13 @@ impl<'s> Scope<'s> {
             LuaExpr::CallExpr(call) if call.is_setmetatable() => match first_argument(call) {
                 Some(table) => self.value(&table),
                 None => of(Value::Unknown),
+            },
+            LuaExpr::CallExpr(call) if call.is_require() => match first_argument(call) {
+                Some(LuaExpr::LiteralExpr(name)) => match name.get_literal() {
+                    Some(LuaLiteralToken::String(name)) => of(Value::Module(name.get_value())),
+                    _ => of(Value::Unknown),
+                },
+                _ => of(Value::Unknown),
             },
             // `M or {}`
             LuaExpr::BinaryExpr(binary) => match binary.get_exprs() {

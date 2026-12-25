@@ -5,6 +5,9 @@ use lsdocs_apidoc::{Item, ItemKind, Location, Param, ParamKind, Signature, Visib
 use crate::annotations::{Annotations, Declares, FieldDoc, joined};
 use crate::scope::{Scope, Slot, SlotId, Value};
 
+/// What the apidoc library calls a name for what is documented elsewhere.
+const REEXPORT: &str = "re-export";
+
 /// An item and where in the file it is.
 pub(crate) type Placed = (usize, Item);
 
@@ -226,8 +229,17 @@ impl<'a> Builder<'a> {
         let scope = self.scope;
         let slot = &scope.slots[id];
         let of = &scope.slots[scope.follow(id)];
-        if slot.ty.is_some() || of.ty.is_some() {
-            return None;
+        if let Some(ty) = slot.ty.or(of.ty) {
+            let name = scope.types[ty].said.declares.name()?;
+            return (within == In::Module)
+                .then(|| self.elsewhere(slot, path, vec![name.to_owned()]));
+        }
+        if let Value::Module(name) = &of.value
+            && within == In::Module
+            && slot.said.is_none()
+        {
+            let name = name.split(['.', '/']).map(str::to_owned).collect();
+            return Some(self.elsewhere(slot, path, name));
         }
         // Its own comment, or that of what it stands for.
         let origin = if slot.said.is_some() { slot } else { of };
@@ -247,6 +259,9 @@ impl<'a> Builder<'a> {
         let is_table =
             slot.name != of.name || matches!(of.value, Value::Table) || !of.fields.is_empty();
         let mut item = Item::new(kind, path);
+        if within == In::Enum {
+            item.construct = Some("field".to_owned());
+        }
         if !is_function && is_table {
             let members = self.members(scope.follow(id), &item.path, In::Table);
             item.members = in_order(members);
@@ -274,6 +289,19 @@ impl<'a> Builder<'a> {
             item.ty = said.and_then(|s| s.ty.clone());
         }
         Some((slot.at, item))
+    }
+
+    /// The name `slot` at `path` for what is documented at `of`.
+    fn elsewhere(&self, slot: &Slot, path: Vec<String>, of: Vec<String>) -> Placed {
+        let mut item = Item::new(ItemKind::Other(REEXPORT.to_owned()), path);
+        item.location = Some((self.location)(slot.at));
+        item.visibility = by_name(&slot.name);
+        item.signature = Some(Signature {
+            text: Some(format!("{} = {}", item.path.join("."), of.join("."))),
+            ..Signature::default()
+        });
+        item.reexport_of = Some(of);
+        (slot.at, item)
     }
 
     /// Gives `item` its signatures: of the parameters `params`, if they are

@@ -132,3 +132,25 @@ fn a_file_that_is_not_text_is_a_problem() {
         "{problems:?}"
     );
 }
+
+/// Files are often read while they are being written.
+#[test]
+fn a_file_cut_off_anywhere_is_read() {
+    for source in [
+        super::pages::SHAPES.to_owned(),
+        super::pages::SHAPES.replace('\n', "\r\n"),
+        "\u{feff}--- \u{e9}\n---@param \u{e9} fun(a: \"\u{e9}\"): \u{e9} # \u{e9}\n\
+         function f(\u{e9}) end --- \u{e9}\nreturn { [\"\u{e9}\"] = f, --- \u{e9}\n}\n"
+            .to_owned(),
+    ] {
+        let ends = source.char_indices().map(|(at, _)| at);
+        let names: Vec<String> = ends.clone().map(|end| format!("src/m{end}.lua")).collect();
+        let files: Vec<_> = names
+            .iter()
+            .map(String::as_str)
+            .zip(ends.map(|end| &source[..end]))
+            .collect();
+        let (items, _) = extract(&files);
+        assert_eq!(items.len(), files.len());
+    }
+}

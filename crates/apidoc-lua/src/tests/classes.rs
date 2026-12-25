@@ -58,6 +58,7 @@ fn a_class_and_its_members() {
             "Square.count = 0",
             "Square.new(side: number): Square",
             "Square:scale(by: number): Square",
+            "m.Square = Square",
             "m.area(s)",
         ]
     );
@@ -75,6 +76,8 @@ fn a_class_and_its_members() {
             "- ``Square + Square: Square``\n- ``Square(side: number): Square``".to_owned()
         )]
     );
+    let name = find(&items, "m.Square");
+    assert_eq!(name.reexport_of, Some(vec!["Square".to_owned()]));
     // It is in the module that declares it.
     assert_eq!(items[0].members[0].path, ["Square"]);
     let kinds: Vec<_> = square
@@ -148,6 +151,7 @@ return M
         [
             "class A",
             "A:f()",
+            "m.A = A",
             "class B",
             "B.x: number",
             "m.g()",
@@ -256,6 +260,7 @@ return { Level = Level }
             "HIGH",
             "enum (key) Name",
             "a = \"x\"",
+            "m.Level = Level",
         ]
     );
     let docs = |path: &str| find(&items, path).docs.clone().unwrap_or_default();

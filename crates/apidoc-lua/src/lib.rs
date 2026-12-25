@@ -1,6 +1,9 @@
 //! First-party plugin documenting Lua APIs from their source code.
 //!
-//! It does not read any source yet: it only declares the `lua` domain.
+//! The source is parsed, never run. What annotations (LuaCATS, as the
+//! language servers for Lua read them) say of parameters, types and classes
+//! is in the signatures; the other text of the comments is shown as the
+//! `jsdoc` style reads it.
 
 mod annotations;
 mod extract;
@@ -11,6 +14,7 @@ mod signature;
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use emmylua_parser::LuaLanguageLevel;
@@ -103,13 +107,42 @@ impl Language for Lua {
         true
     }
 
+    /// `Square:scale` is `scale` in `Square`.
+    fn read_name<'n>(&self, name: &'n str) -> Cow<'n, str> {
+        signature::read_name(name)
+    }
+
+    fn describe(&self, construct: &Construct, signature: &str, scope: &[String]) -> Option<Item> {
+        signature::describe(construct, signature, scope)
+    }
+
     fn vocabulary(&self) -> Vocabulary {
+        use ItemKind::*;
+        let construct = Construct::new;
         Vocabulary {
             constructs: vec![
-                Construct::new("module", ItemKind::Module, "module").scope(ScopeKind::Names),
+                construct("module", Module, "module").scope(ScopeKind::Names),
+                construct("class", Class, "class"),
+                construct("function", Function, "function"),
+                construct("method", Method, "method"),
+                construct("field", Field, "field"),
+                construct("variable", Variable, "variable"),
+                construct("alias", TypeAlias, "alias"),
+                construct("enum", Enum, "enum"),
             ],
             scope_directive: Some("current-module".into()),
-            roles: vec![RoleDecl::new("mod", &["module"]), RoleDecl::new("obj", &[])],
+            roles: vec![
+                RoleDecl::new("func", &["function", "method", "class"]),
+                RoleDecl::new("meth", &["method", "function"]),
+                RoleDecl::new("class", &["class"]),
+                RoleDecl::new("field", &["field"]),
+                RoleDecl::new("data", &["variable", "field"]),
+                RoleDecl::new("alias", &["alias"]),
+                RoleDecl::new("enum", &["enum"]),
+                RoleDecl::new("type", &["class", "alias", "enum"]),
+                RoleDecl::new("mod", &["module"]),
+                RoleDecl::new("obj", &[]),
+            ],
             ..Vocabulary::default()
         }
     }

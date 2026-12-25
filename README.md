@@ -4,7 +4,192 @@ Part of [lsdocs](https://github.com/lsdocs), a documentation processor
 built on an LSP-style protocol, whose parsers, transformers and renderers
 are plugins.
 
-`crates/apidoc-lua` (`lsdocs-apidoc-lua`): documents Lua modules from their
-source, in the `lua` domain.
+`crates/apidoc-lua` (`lsdocs-apidoc-lua`, builtin `apidoc-lua`): documents Lua
+modules from their source, in the `lua` domain. It reads Lua 5.1 to 5.5 and
+LuaJIT with the emmylua parser, and the annotations of the Lua language
+servers (LuaCATS: `---@param`, `---@class`, ...). It runs no code and needs no
+Lua installed.
 
-It does not read any source yet.
+## Settings
+
+```toml
+[plugins.settings]
+paths = ["src", "types/api.lua"]  # required: directories and files
+version = "5.4"                   # or "5.1", "5.2", "5.3", "5.5", "jit"
+```
+
+The settings all apidoc plugins share (`pages`, `groups`, `private`, ...) work
+here too.
+
+## What is documented
+
+```lua
+--- Shapes.
+
+--- A shape with four equal sides.
+---@class Square: Shape
+---@field side number Its length.
+local Square = {}
+
+--- Scales it.
+---@param by number By how much.
+---@return Square scaled The new one.
+function Square:scale(by) end
+
+local M = { Square = Square }
+
+--- The area.
+---@param s Square
+---@return number
+function M.area(s) end
+
+return M
+```
+
+- **Modules** are named by their path: `src/shapes/init.lua` of `src` is
+  `shapes`, `src/shapes/round.lua` is `shapes.round`. `---@meta name` names
+  the module instead. Its text is the first doc comment of the file, if a
+  blank line follows it, or else that over the table it returns.
+- **Members** of a module are what the table it returns holds, called by the
+  module's name: `shapes.area`. Of a `---@meta` file they are its globals too,
+  by their own names.
+- **Classes, aliases and enums** go by the name in their annotation: `Square`,
+  `vim.Opt`. They are in the module of the file that declares them, returned
+  or not. If the module holds the class, `shapes.Square` is another name for
+  it, in links too.
+- **Members of a class** are its `---@field`s and what is assigned to the
+  variable under the annotation.
+- **Private** is what is marked `---@private` or `---@package` and names
+  starting with `_`; `---@protected` is protected. Neither is shown unless
+  asked for.
+
+A name assigned more than once is documented where it first has a comment.
+
+## Comments
+
+Doc comments are lines starting with `---`, right over what they document, or
+after it on the same line. Their text is Markdown.
+
+| Annotation | Shown as |
+| --- | --- |
+| `@param`, `@return`, `@generic`, `@type`, `@async` | the signature, and their text |
+| `@overload fun(...)` | another signature; of a class, under "Operators" |
+| `@class A: B`, `@field` | the class with its bases, and a field |
+| `@alias A`, `@enum A` | the type, or the values of the table |
+| `---\| "x" # text` | a value of the type, in a list if one has a text |
+| `@operator add(B): C` | `A + B: C` under "Operators" |
+| `@deprecated`, `@see` | as such |
+| `@version` | under "Lua version" |
+| `@diagnostic`, `@cast`, `@as`, `@module`, `@source`, `@nodiscard` | nothing |
+| any other, such as `@usage` or `@group` | as the `jsdoc` style reads it |
+
+- `[text](lua://Name)` links to the documentation of `Name`.
+- Lines over a `---@field` without a text of its own are its text.
+- Text goes on over the lines after a tag, up to a blank one (`---`). What is
+  after that belongs to the whole comment.
+- The first word after a `@return` type is the name of the value, unless it
+  starts a sentence (`The`, `a`, `whether`, ...). `#` before the text says there
+  is no name.
+
+## The `lua` domain
+
+Directives: `lua:module`, `lua:class`, `lua:function`, `lua:method`,
+`lua:field`, `lua:variable`, `lua:alias` and `lua:enum`, each also with `auto-`
+(`lua:auto-class`), `lua:auto-group` and `lua:current-module`.
+
+Roles: `lua:func`, `lua:meth`, `lua:class`, `lua:field`, `lua:data`,
+`lua:alias`, `lua:enum`, `lua:type` (a class, alias or enum), `lua:mod` and
+`lua:obj` (anything).
+
+`Square:scale` and `Square.scale` name the same method.
+
+## Groups
+
+`---@group helpers` in a doc comment puts the item in a group, and
+`lua:auto-group` places the items of a group on a page. The setting `groups`
+gives items without a tag their groups, by pattern:
+
+```toml
+groups = { helpers = ["shapes.to*"] }
+```
+
+## Options of the auto directives
+
+```markdown
+:::{lua:auto-class} Square
+:with-summary:
+:dialect-preset: google
+:::
+```
+
+- `:with-summary:` puts tables of the members, or of a group's items, before
+  them: each name with a link and the first paragraph of its doc comment.
+  With `:no-members:`, only the tables are shown.
+- `:dialect-preset:` says how the doc comments shown are read, whatever the
+  settings say: `plain`, `google`, `numpy`, `sphinx`, `doxygen` or `jsdoc`.
+  `sphinx` is written in reStructuredText, `doxygen` and `jsdoc` in
+  Markdown, and the others in the markup set.
+
+The setting `auto_directive_defaults` gives them another default:
+
+```toml
+[auto_directive_defaults]
+with-summary = true
+dialect-preset = "google"
+```
+
+`:no-summary:` and `:with-members:` deviate from it on one directive.
+
+## Generated pages
+
+With the setting `pages`, the plugin makes the pages of the API:
+
+```toml
+paths = ["src"]
+
+[pages]
+root = "api"             # required: the directory of the pages
+split = "class"          # a page per module (default), class or item
+markup = "md"            # of the built-in templates, or "rst"
+# templates = "templates"  # a directory of your own Jinja templates
+exclude = ["internal.*"]
+```
+
+The module `io.read` is on `api/io/read/index`, and with `split = "class"`
+its class `Reader` on `api/io/read/Reader`.
+
+A template places items with the auto directives, `{{ auto(item) }}`; yours
+are files named for what a page is about, such as `module.md.jinja`,
+`class.md.jinja` or `item.md.jinja`. A pattern in `exclude` that fits a
+module leaves out the pages below it too.
+
+A page you write at the path of a generated one takes its place, and links
+to an item go to the written page that places it.
+
+## The executable
+
+lsdocs has the plugin built in. The `lsdocs-apidoc-lua` executable is
+the same plugin on its own, for a version other than the one built into
+lsdocs: install it with `cargo binstall lsdocs-apidoc-lua`,
+`pip install lsdocs-apidoc-lua` or
+`npm install -g @lsdocs/apidoc-lua`, then use it in place of the
+built-in with
+
+```toml
+[[plugins]]
+name = "apidoc-lua"
+command = ["lsdocs-apidoc-lua", "run-plugin"]
+```
+
+It has no commands; `--version` prints the plugin's version and protocol
+version. It needs nothing besides itself at run time.
+
+## Known limitations
+
+- Types are what the annotations say: none are inferred from the code.
+- The names in signatures are not links yet.
+- What a function adds to a table when it runs (`self.side = side` in a
+  constructor) is not seen: a `---@field` documents it.
+- A module that returns a function, or what a call makes, has only its own
+  text.
+- LDoc's own tags (`@tparam`, `@treturn`, ...) are not read as such.
