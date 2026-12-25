@@ -168,9 +168,6 @@ impl<'a> Builder<'a> {
         for field in fields {
             let mut path = path.to_vec();
             path.push(field.name.clone());
-            if out.iter().any(|(_, known)| known.path == path) {
-                continue;
-            }
             let mut item = Item::new(ItemKind::Field, path);
             item.location = Some((self.location)(field.at));
             item.visibility = field.visibility.unwrap_or(by_name(&field.name));
@@ -181,7 +178,10 @@ impl<'a> Builder<'a> {
                 item.extra.insert("optional".to_owned(), String::new());
             }
             set_docs(&mut item, &field.docs);
-            out.push((field.at, item));
+            match out.iter_mut().find(|(_, known)| known.path == item.path) {
+                Some((_, known)) => declare_again(known, item),
+                None => out.push((field.at, item)),
+            }
         }
         for (at, mut item) in assigned {
             let Some((_, known)) = out.iter_mut().find(|(_, known)| known.path == item.path) else {
@@ -437,6 +437,41 @@ pub(crate) fn take_docs(item: &mut Item, other: &mut Item) {
     }
 }
 
+/// Adds the declaration `other` of the field `known`: of a function it is
+/// one more way to call it.
+fn declare_again(known: &mut Item, mut other: Item) {
+    let is_called = known.signature.is_some() || !known.overloads.is_empty();
+    if !is_called || other.signature.is_none() {
+        merge(known, other);
+        return;
+    }
+    let (ty, extra) = (known.ty.take(), known.extra.clone());
+    let is_first = known.overloads.is_empty();
+    other.kind = known.kind.clone();
+    known.add_overload(other);
+    if let Some(first) = known.overloads.first_mut().filter(|_| is_first) {
+        first.ty = ty;
+        first.extra = extra;
+    }
+}
+
+/// `overloads` of a field, as those of the function `of` it is.
+fn of_function(overloads: Vec<Item>, of: &Item) -> Vec<Item> {
+    let is_method = of.kind == ItemKind::Method;
+    let own = overloads.into_iter().map(|mut one| {
+        one.kind = of.kind.clone();
+        one.ty = None;
+        one.extra.clear();
+        if let Some(signature) = one.signature.as_mut().filter(|_| is_method)
+            && signature.params.first().is_some_and(|p| p.name == "self")
+        {
+            signature.params.remove(0);
+        }
+        one
+    });
+    own.collect()
+}
+
 /// Adds what `other` says of the same thing to `known`. The text of the one
 /// that has some is shown, or else that of `known`.
 pub(crate) fn merge(known: &mut Item, mut other: Item) {
@@ -464,10 +499,27 @@ pub(crate) fn merge(known: &mut Item, mut other: Item) {
         {
             fill(known.signature.get_or_insert_default(), theirs);
         }
+        if !other.kind.is_callable() && !other.overloads.is_empty() {
+            let says_more =
+                |s: &Signature| s.returns.is_some() || s.params.iter().any(|p| p.ty.is_some());
+            let is_told = known.signature.as_ref().is_some_and(says_more);
+            let overloads = of_function(std::mem::take(&mut other.overloads), known);
+            if is_told || !known.overloads.is_empty() {
+                for one in overloads {
+                    known.add_overload(one);
+                }
+            } else {
+                known.signature = None;
+                known.overloads = overloads;
+            }
+        }
     } else {
         known.signature = known.signature.take().or(other.signature);
         known.ty = known.ty.take().or(other.ty);
         known.value = known.value.take().or(other.value);
+        if known.ty.is_none() && known.overloads.is_empty() {
+            known.overloads = std::mem::take(&mut other.overloads);
+        }
     }
     for base in other.bases {
         if !known.bases.contains(&base) {

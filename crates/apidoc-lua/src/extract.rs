@@ -52,7 +52,7 @@ pub(crate) fn extract(
                     }
                     Err(e) => out
                         .diagnostics
-                        .push(problem(format!("cannot read {}: {e}", file.shown))),
+                        .push(problem(format!("cannot parse {}: {e}", file.shown))),
                 }
             }
             Err(e) => out
@@ -168,7 +168,7 @@ fn module(
     );
     let mut item = Item::new(ItemKind::Module, path);
     item.location = Some(source.location(0));
-    let is_private = file.module.last().is_some_and(|name| name.starts_with('_'));
+    let is_private = file.module.iter().any(|name| name.starts_with('_'));
     if is_private && scope.meta.is_none() {
         item.visibility = Visibility::Private;
     }
@@ -228,9 +228,15 @@ fn put_together(mut read: Vec<Module>) -> Vec<Item> {
         }
         // Those in a class of the same file are its members.
         own.sort_by_key(|(at, item)| (std::cmp::Reverse(item.path.len()), *at));
+        let holders: HashSet<Vec<String>> = own
+            .iter()
+            .flat_map(|(_, item)| (1..item.path.len()).map(|len| item.path[..len].to_vec()))
+            .collect();
         let mut left: Vec<Placed> = Vec::new();
-        for (at, item) in own {
-            let item = own_members(item, &mut left);
+        for (at, mut item) in own {
+            if holders.contains(&item.path) {
+                item = own_members(item, &mut left);
+            }
             left.push((at, item));
         }
         module.members.extend(left);
@@ -264,14 +270,20 @@ fn put_together(mut read: Vec<Module>) -> Vec<Item> {
     }
     let merged = links::merged(more.iter(), &modules);
     for mut item in more {
-        if modules.contains(&item.path) && is_class(&item) {
+        let is_module = is_class(&item) && modules.contains(&item.path);
+        if is_module {
             for member in &mut item.members {
                 if member.kind == ItemKind::Field {
                     member.kind = ItemKind::Variable;
                 }
             }
         }
-        let known = out.iter_mut().find_map(|m| find(m, &item.path));
+        // Not what only has its name.
+        let known = if is_module {
+            out.iter_mut().find(|m| m.path == item.path)
+        } else {
+            out.iter_mut().find_map(|m| find_type(m, &item.path))
+        };
         if let Some(known) = known {
             merge(known, item);
         }
@@ -335,11 +347,16 @@ fn rebase(item: &mut Item, len: usize, path: &[String]) {
     }
 }
 
-fn find<'i>(item: &'i mut Item, path: &[String]) -> Option<&'i mut Item> {
-    if item.path == path {
+fn is_type(item: &Item) -> bool {
+    item.kind.is_type() || item.kind == ItemKind::TypeAlias
+}
+
+/// The type at `path` in `item`.
+fn find_type<'i>(item: &'i mut Item, path: &[String]) -> Option<&'i mut Item> {
+    if item.path == path && is_type(item) {
         return Some(item);
     }
-    item.members.iter_mut().find_map(|m| find(m, path))
+    item.members.iter_mut().find_map(|m| find_type(m, path))
 }
 
 /// Leaves out what is documented twice: a field of a module that is another
@@ -357,6 +374,8 @@ fn settle(modules: &mut [Item]) {
                 members.push(member);
             }
         }
+        // What is said of a private field is not for all.
+        fields.retain(|field| field.visibility == Visibility::Public);
         for mut field in fields {
             let module = modules.iter_mut().find(|m| m.path == field.path);
             match module {
@@ -365,7 +384,6 @@ fn settle(modules: &mut [Item]) {
                 _ => {}
             }
         }
-        let is_type = |item: &Item| item.kind.is_type() || item.kind == ItemKind::TypeAlias;
         let of_types: HashSet<Vec<String>> = members
             .iter()
             .filter(|m| is_type(m))

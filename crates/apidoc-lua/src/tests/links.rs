@@ -128,6 +128,26 @@ fn type_parameters_are_no_types() {
     assert_eq!(put, [[u], [u]]);
 }
 
+/// Those of one place do not hide types elsewhere.
+#[test]
+fn where_type_parameters_end() {
+    let items = module(
+        "---@class T\n\n---@class S\n\n---@class m<T, const S>\n---@field s S\n\
+         \n---@class U\n---@field t T\n\
+         ---@field f fun<T>(a: T)|T\n---@field o { a: fun<S>(x: S), b: S }\n\
+         ---@field [string] { [K in S]: K }\n\nlocal M = {}\n---@vararg U[]|S|Q.R\n\
+         function M.f(...) end\nreturn M\n",
+    );
+    let links = |path: &str| links_of(find(&items, path));
+    let (s, t) = ("S: type S", "T: type T");
+    assert_eq!(links("m.s"), [""; 0]);
+    assert_eq!(links("m.f"), ["U: type U", "Q.R: type Q.R"]);
+    assert_eq!(links("U.t"), [t]);
+    assert_eq!(links("U.f"), [t]);
+    assert_eq!(links("U.o"), [s]);
+    assert_eq!(links("U.[string]"), [s]);
+}
+
 #[test]
 fn names_lead_to_where_types_are() {
     let files = [

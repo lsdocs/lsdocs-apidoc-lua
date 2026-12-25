@@ -306,3 +306,213 @@ fn small_ones() {
     assert_eq!(find(&items, "E.name").kind, ItemKind::Function);
     assert_eq!(signature(find(&items, "E.name")), "E.name(x)");
 }
+
+#[test]
+fn a_class_that_is_a_module_held_by_another() {
+    let ui = "---@class m.ui\n---@field a number The a.\nlocal U = {}\n--- Opens.\n\
+              function U.open() end\nreturn U\n";
+    let documented = format!("--- The UI.\n{ui}");
+    for (parent, ui) in [
+        ("local M = {}\nM.ui = require(\"m.ui\")\nreturn M\n", ui),
+        ("return { ui = require(\"m.ui\") }\n", ui),
+        ("local M = {}\nM.ui = {}\nreturn M\n", ui),
+        (
+            "---@class m\n---@field ui m.ui\nlocal M = {}\nreturn M\n",
+            ui,
+        ),
+        (
+            "local M = {}\nM.ui = require(\"m.ui\")\nreturn M\n",
+            documented.as_str(),
+        ),
+    ] {
+        let (items, _) = extract(&[("src/m/init.lua", parent), ("src/m/ui.lua", ui)]);
+        let mut all = names(&items);
+        all.sort();
+        assert_eq!(all, ["m", "m.ui", "m.ui.a", "m.ui.open"], "{parent}");
+        assert_eq!(find(&items, "m.ui").kind, ItemKind::Module);
+        assert_eq!(docs(&items, "m.ui.open"), "Opens.");
+    }
+    // A function of its name does not take them.
+    let parent = "local M = {}\nfunction M.ui() end\nreturn M\n";
+    let (items, _) = extract(&[("src/m/init.lua", parent), ("src/m/ui.lua", ui)]);
+    let function = items[0]
+        .members
+        .iter()
+        .find(|m| m.kind == ItemKind::Function);
+    assert!(function.unwrap().members.is_empty());
+    // Nor does a variable of the type.
+    let (items, _) = extract(&[
+        (
+            "src/a.lua",
+            "local M = {}\n---@type a.cfg\nM.cfg = {}\nreturn M\n",
+        ),
+        ("src/b.lua", "---@class a.cfg\n---@field b number\n"),
+        ("src/c.lua", "---@class a.cfg\n---@field c number\n"),
+    ]);
+    let all: Vec<_> = items.iter().flat_map(Item::walk).collect();
+    let class = all.iter().find(|i| i.kind == ItemKind::Class).unwrap();
+    assert_eq!(class.members.len(), 2);
+}
+
+#[test]
+fn what_a_broken_file_returns() {
+    let start = "local priv = { password = 1 }\nlocal M = {}\n--- One.\nfunction M.one() end\n";
+    for broken in ["M.s = [[\n", "M.t = {\nfunction M.two() end\n"] {
+        let (items, _) = extract(&[("src/m.lua", &format!("{start}{broken}return M\n"))]);
+        assert_eq!(docs(&items, "m.one"), "One.", "{broken}");
+        assert!(!names(&items).contains(&"m.password".to_owned()));
+    }
+    // Something else is returned.
+    let source = "local H = {}\n--- Secret.\nfunction H.secret() end\nlocal = 1\n\
+                  local function run() end\nreturn run\n";
+    let (items, _) = extract(&[("src/m.lua", source)]);
+    assert_eq!(names(&items), ["m"]);
+    // Not written yet.
+    let (items, _) = extract(&[("src/m.lua", &format!("{start}M.\n"))]);
+    assert_eq!(names(&items), ["m", "m.one"]);
+}
+
+#[test]
+fn files_in_private_directories() {
+    let (items, _) = extract(&[
+        ("src/_in/foo.lua", "return {}\n"),
+        ("src/a/_p/b.lua", "return {}\n"),
+    ]);
+    let public = |i: &&Item| i.visibility == Visibility::Public;
+    assert_eq!(items.iter().filter(public).count(), 0);
+}
+
+#[test]
+fn tags_after_a_type_are_the_functions() {
+    let of = |comment: &str| {
+        let source = format!("local M = {{}}\n{comment}function M.f(cb, ...) end\nreturn M\n");
+        module(&source)
+    };
+    let items = of("---@alias Cb fun()\n---@private\n---@param cb Cb\n");
+    assert_eq!(find(&items, "Cb").visibility, Visibility::Public);
+    assert_eq!(find(&items, "m.f").visibility, Visibility::Private);
+    let items = of("---@alias Cb fun()\n--- Registers.\n---@overload fun(a: Cb)\n");
+    assert_eq!(docs(&items, "Cb"), "");
+    let f = find(&items, "m.f");
+    assert_eq!(f.overloads.len(), 2);
+    assert_eq!(f.overloads[0].docs.as_deref(), Some("Registers."));
+    let items = of("---@alias Cb fun()\n--- Text.\n---@deprecated Use on.\n---@param cb Cb\n");
+    assert_eq!(docs(&items, "Cb"), "");
+    assert_eq!(docs(&items, "m.f"), "Text.\n\n@deprecated Use on.");
+    let items = of(
+        "---@class P\n---@field x number The x,\n--- in metres.\n---\n--- Sets up.\n\
+         ---@overload fun(a: P)\n---@param cb P\n",
+    );
+    assert_eq!(find(&items, "P").sections, []);
+    assert_eq!(docs(&items, "P.x"), "The x,\nin metres.");
+    let f = find(&items, "m.f");
+    assert_eq!(f.overloads[0].docs.as_deref(), Some("Sets up."));
+    let items = of("---@class P\n---@vararg P\n");
+    assert_eq!(signature(find(&items, "m.f")), "m.f(cb, ...: P)");
+    // Of a class alone they are its own.
+    let items = module("---@class P\n---@overload fun(): P\n---@deprecated No.\n");
+    assert_eq!(find(&items, "P").sections.len(), 1);
+    assert_eq!(docs(&items, "P"), "@deprecated No.");
+}
+
+#[test]
+fn a_field_declared_again() {
+    let items = module(
+        "---@class Ev\n---@field on fun(self: Ev, n: \"a\", cb: fun()) On a.\n\
+         ---@field on fun(self: Ev, n: \"b\", cb: fun(x: number)) On b.\n\
+         ---@field n number One.\n---@field n string Two.\nlocal Ev = {}\n\
+         function Ev:on(n, cb) end\n",
+    );
+    let on = find(&items, "Ev.on");
+    assert_eq!(on.kind, ItemKind::Method);
+    let shown: Vec<_> = on
+        .overloads
+        .iter()
+        .map(|o| (signature(o), o.docs.as_deref().unwrap()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("Ev:on(n: \"a\", cb: fun())".to_owned(), "On a."),
+            ("Ev:on(n: \"b\", cb: fun(x: number))".to_owned(), "On b."),
+        ]
+    );
+    let n = find(&items, "Ev.n");
+    assert_eq!(docs(&items, "Ev.n"), "One.");
+    assert_eq!(n.merged_docs, ["Two."]);
+}
+
+#[test]
+fn a_comment_before_a_key() {
+    let items = module(
+        "local M = {}\nM[ --[[key]] 1] = 2\nM[ -- c\n \"b\"] = M[ --[[x]] 2]\n\
+         local t = { [ --[[y]] 3] = 1 }\n--- F.\nfunction M.f() end\nreturn M\n",
+    );
+    assert_eq!(docs(&items, "m.f"), "F.");
+}
+
+#[test]
+fn a_private_field_that_is_a_module() {
+    let (items, _) = extract(&[
+        (
+            "src/m/init.lua",
+            "local M = {}\n--- Secret.\n---@private\nM.ui = require(\"m.ui\")\nreturn M\n",
+        ),
+        ("src/m/ui.lua", "return {}\n"),
+    ]);
+    assert_eq!(names(&items), ["m", "m.ui"]);
+    assert_eq!(docs(&items, "m.ui"), "");
+}
+
+#[test]
+fn values_after_more() {
+    let items = module(
+        "local M = {}\n---@param a string How,\n--- in short.\n---| \"r\" # Read.\n---| \"w\"\n\
+         function M.f(a) end\n---@type string\n---| \"x\" # An x.\nM.v = nil\nreturn M\n",
+    );
+    assert_eq!(
+        signatures(&items),
+        ["m.f(a: string | \"r\" | \"w\")", "m.v: string | \"x\""]
+    );
+    assert_eq!(
+        docs(&items, "m.f"),
+        "@param a How,\nin short.\n\n- ``\"r\"``: Read.\n- ``\"w\"``"
+    );
+    assert_eq!(docs(&items, "m.v"), "- ``\"x\"``: An x.");
+}
+
+#[test]
+fn what_is_no_fence() {
+    let of = |text: &str| {
+        let source =
+            format!("local M = {{}}\n---@param x number A:\n{text}function M.f(x) end\nreturn M\n");
+        docs(&module(&source), "m.f")
+    };
+    assert_eq!(
+        of("--- ```code``` more\n---\n--- Body.\n"),
+        "Body.\n\n@param x A:\n```code``` more"
+    );
+    assert_eq!(
+        of("--- ````\n--- ```\n---\n--- in\n--- ````\n---\n--- Body.\n"),
+        "Body.\n\n@param x A:\n````\n```\n\nin\n````"
+    );
+}
+
+/// Files made by tools may be large.
+#[test]
+fn large_files() {
+    use std::fmt::Write;
+    let mut source = String::from("---@alias Ev\n");
+    for i in 0..3000 {
+        writeln!(source, "---| T{i} # t").unwrap();
+    }
+    let names: Vec<String> = (0..800).map(|i| format!("T{i}")).collect();
+    writeln!(source, "\n---@alias U {}\n", names.join("|")).unwrap();
+    for i in 0..3000 {
+        writeln!(source, "---@class C{i}\n").unwrap();
+    }
+    let start = std::time::Instant::now();
+    assert_eq!(module(&source)[0].members.len(), 3002);
+    // Far less, but for busy machines.
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+}

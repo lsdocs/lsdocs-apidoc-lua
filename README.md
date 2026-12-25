@@ -60,12 +60,14 @@ return M
 - **Members of a class** are its `---@field`s and what is assigned to the
   variable under the annotation.
 - **Private** is what is marked `---@private` or `---@package` and names
-  starting with `_` (but not a `---@meta` file's); `---@protected` is
-  protected. Neither is shown unless asked for.
+  starting with `_`, as are the files in a directory of such a name (but
+  not a `---@meta` file); `---@protected` is protected. Neither is shown
+  unless asked for.
 
 A name assigned more than once is documented where it first has a comment. A
 class declared in several files has the members of all, and the text of the
-first that has one.
+first that has one. A `---@field` declared again with another `fun(...)` is
+one more signature of it.
 
 ## Comments
 
@@ -89,6 +91,9 @@ after it on the same line. Their text is Markdown.
 - Lines over a `---@field` without a text of its own are its text.
 - Text goes on over the lines after a tag, up to a blank one (`---`). What is
   after that belongs to the whole comment.
+- A comment may declare a type and go on with a function: what follows the
+  type and its fields is the function's, if one of its tags (`@param`,
+  `@return`, ...) is there.
 - The first word after a `@return` type is the name of the value, unless it
   starts a sentence (`The`, `a`, `whether`, ...). `#` before the text says there
   is no name.
