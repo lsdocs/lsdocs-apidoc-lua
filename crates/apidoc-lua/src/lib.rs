@@ -6,6 +6,7 @@
 //! `jsdoc` style reads it.
 
 mod annotations;
+mod exports;
 mod extract;
 mod files;
 mod items;
@@ -97,7 +98,7 @@ impl Language for Lua {
     }
 
     fn cache_key(&self) -> String {
-        "2".to_owned()
+        "3".to_owned()
     }
 
     fn signature(&self, item: &Item) -> String {

@@ -414,3 +414,29 @@ async fn findings_are_at_the_comment() {
     let shown = format!("{:?}", all[0]);
     assert!(shown.contains("Nope") && shown.contains("m.lua"), "{shown}");
 }
+
+#[tokio::test]
+async fn names_taken_from_other_modules_are_found() {
+    let files = [
+        (
+            "src/geo/init.lua",
+            "local impl, round = require(\"geo._impl\"), require(\"geo.round\")\n\
+             return { area = impl.area, carea = round.carea }\n",
+        ),
+        (
+            "src/geo/_impl.lua",
+            "local M = {}\n--- The area.\nfunction M.area(x) end\nreturn M\n",
+        ),
+        (
+            "src/geo/round.lua",
+            "local M = {}\n--- Of a circle.\nfunction M.carea(r) end\nreturn M\n",
+        ),
+    ];
+    let page = "{lua:func}`geo.area` {lua:func}`geo.carea`\n\n:::{lua:auto-module} geo\n:::\n\n\
+                :::{lua:auto-module} geo.round\n:::\n";
+    let out = build_with(&files, json!({"paths": ["src"]}), page).await;
+    assert_eq!(wrong(&out), [""; 0]);
+    let to = links(&out)[..2].to_vec();
+    assert!(to[0].ends_with(" -> #lua.geo.area"), "{to:?}");
+    assert!(to[1].ends_with(" -> #lua.geo.round.carea"), "{to:?}");
+}

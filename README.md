@@ -53,10 +53,16 @@ return M
 - **Members** of a module are what the table it returns holds, called by the
   module's name: `shapes.area`. Of a `---@meta` file they are its globals too,
   by their own names.
+- **What a module takes from another one** (`area = require("shapes.impl").area`,
+  or a whole module) is a link to it. If that is private by its name, or its
+  file is, it is documented by the name it is taken as: a function of `shapes/_impl.lua` is
+  `shapes.area`. Of several such names, that of the module with the shortest
+  path is taken, and the others are links. If the other module is not
+  documented, only the name is known.
 - **Classes, aliases and enums** go by the name in their annotation: `Square`,
   `vim.Opt`. They are in the module of the file that declares them, returned
-  or not. If the module holds the class, `shapes.Square` is another name for
-  it, in links too.
+  or not, or, if that is private, in the one that takes them. If the module
+  holds the class, `shapes.Square` is another name for it, in links too.
 - **Members of a class** are its `---@field`s and what is assigned to the
   variable under the annotation.
 - **Private** is what is marked `---@private` or `---@package` and names
@@ -135,9 +141,10 @@ groups = { helpers = ["shapes.to*"] }
 - `:dialect-preset:` says how the doc comments shown are read, whatever the
   settings say: `plain`, `google`, `numpy`, `sphinx`, `doxygen` or `jsdoc`.
   `sphinx` is written in reStructuredText, `doxygen` and `jsdoc` in
-  Markdown, and the others in the markup set. Only `jsdoc`, the default, and
-  `doxygen` read annotations: with the others, `@param` and the like are
-  shown as text.
+  Markdown, and the others in the markup set. Signatures, fields and
+  operators come from the annotations whatever the preset, but only `jsdoc`,
+  the default, and `doxygen` read the text in them: with the others, the lines
+  of `@param` and the like are shown as text too.
 
 The setting `auto_directive_defaults` gives them another default:
 
@@ -210,6 +217,9 @@ field's key (`[Mode]`) stay text.
   constructor) is not seen: a `---@field` documents it.
 - A module that returns a function, or what a call makes, has only its own
   text: the first doc comment of the file, or else that over the `return`.
+- A module that returns another one (`return require("shapes.impl")`) does not
+  have its members. Nor is it seen what a table in a module, or a class, takes
+  from another module.
 - What is assigned in a loop or in a function is not seen.
 - Of a file with a mistake in its code, what the parser cannot make out is
   left out, with a warning. For a missing `end`, that is at the end of the
