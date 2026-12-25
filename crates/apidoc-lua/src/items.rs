@@ -335,6 +335,7 @@ impl<'a> Builder<'a> {
         for overload in &said.overloads {
             let mut other = Item::new(item.kind.clone(), item.path.clone());
             other.signature = Some(overload.clone());
+            drop_self(&mut other);
             other.location.clone_from(&item.location);
             other.visibility = item.visibility;
             item.add_overload(other);
@@ -455,18 +456,24 @@ fn declare_again(known: &mut Item, mut other: Item) {
     }
 }
 
+/// Leaves out the `self` that a type written for the method `item` has: the
+/// colon of its name says it.
+fn drop_self(item: &mut Item) {
+    if let Some(signature) = item.signature.as_mut()
+        && item.kind == ItemKind::Method
+        && signature.params.first().is_some_and(|p| p.name == "self")
+    {
+        signature.params.remove(0);
+    }
+}
+
 /// `overloads` of a field, as those of the function `of` it is.
 fn of_function(overloads: Vec<Item>, of: &Item) -> Vec<Item> {
-    let is_method = of.kind == ItemKind::Method;
     let own = overloads.into_iter().map(|mut one| {
         one.kind = of.kind.clone();
         one.ty = None;
         one.extra.clear();
-        if let Some(signature) = one.signature.as_mut().filter(|_| is_method)
-            && signature.params.first().is_some_and(|p| p.name == "self")
-        {
-            signature.params.remove(0);
-        }
+        drop_self(&mut one);
         one
     });
     own.collect()
