@@ -381,7 +381,7 @@ fn named(tags: &[Tag<'_>]) -> (Option<bool>, Option<Name>) {
         has_colon: name.rfind(':') > name.rfind('.'),
         parts,
     };
-    (kind, Some(name).filter(|_| is_whole))
+    (kind, is_whole.then_some(name))
 }
 
 /// What the comment with `tags` says of its file.
