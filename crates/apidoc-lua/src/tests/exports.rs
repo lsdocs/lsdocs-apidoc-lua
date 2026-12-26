@@ -423,3 +423,168 @@ fn tags_over_a_name_are_kept() {
         "{area:?}"
     );
 }
+
+/// Names in a class, which may be its module.
+#[test]
+fn what_a_class_takes_is_followed() {
+    let body = "local M = {}\nM.a = require(\"geo.round\").area\n\
+         --- Mine.\nM.area = require(\"geo._impl\").area\nM.n = require(\"geo._impl\").n\n\
+         M.Hid = require(\"geo._impl\").Hid\nM.no = require(\"ext\").no\nreturn M\n";
+    for class in ["geo", "Plain"] {
+        let init = format!("---@class {class}\n{body}");
+        let (items, problems) = extract(&[("src/geo/init.lua", &init), ROUND, IMPL]);
+        assert_eq!(problems, [""; 0]);
+        let at = |name: &str| format!("{class}.{name}");
+        assert_eq!(
+            leads_to(&items, &at("a")).as_deref(),
+            Some("geo.round.area")
+        );
+        let area = find(&items, &at("area"));
+        assert_eq!(signature(area), format!("{class}.area(x: number): Hid"));
+        assert_eq!(area.docs.as_deref(), Some("Mine."));
+        let kind = if class == "geo" {
+            ItemKind::Variable
+        } else {
+            ItemKind::Field
+        };
+        let n = find(&items, &at("n"));
+        assert_eq!((&n.kind, n.docs.as_deref()), (&kind, Some("How many.")));
+        assert_eq!(leads_to(&items, &at("Hid")).as_deref(), Some("Hid"));
+        assert_eq!(find(&items, &at("no")).kind, kind);
+        // The class is one of the module, not of the class.
+        let geo = find(&items, "geo");
+        assert!(geo.members.iter().any(|m| m.qualified(".") == "Hid"));
+        assert_eq!(find(&items, "Hid").docs.as_deref(), Some("Hidden."));
+    }
+}
+
+#[test]
+fn a_class_that_is_a_module_holds_types_and_modules() {
+    let (items, _) = extract(&[
+        (
+            "src/geo/init.lua",
+            "---@class geo\nlocal M = {}\n---@class Own\nlocal Own = {}\nOwn.__index = Own\n\
+             Own.me = Own\nM.Own = Own\nM.impl = require(\"geo._impl\")\nreturn M\n",
+        ),
+        IMPL,
+    ]);
+    assert_eq!(leads_to(&items, "geo.Own").as_deref(), Some("Own"));
+    assert_eq!(find(&items, "geo.impl").kind, ItemKind::Module);
+    assert_eq!(
+        find(&items, "geo.impl.area").docs.as_deref(),
+        Some("The area.")
+    );
+    let all = names(&items);
+    assert!(
+        !all.iter().any(|n| n == "Own.me" || n == "Own.__index"),
+        "{all:?}"
+    );
+}
+
+#[test]
+fn a_field_with_a_type_of_its_own_is_documented_there() {
+    let (items, _) = extract(&[
+        (
+            "src/geo/init.lua",
+            "---@class geo\n---@field area fun(x: string) Its own.\n---@field n string\n\
+             local M = {}\nM.area = require(\"geo._impl\").area\nM.n = require(\"geo._impl\").n\nreturn M\n",
+        ),
+        IMPL,
+    ]);
+    for name in ["geo.area", "geo.n"] {
+        let item = find(&items, name);
+        assert_eq!(item.reexport_of, None);
+        assert!(!signature(item).contains('='), "{}", signature(item));
+    }
+    assert_eq!(find(&items, "geo.area").docs.as_deref(), Some("Its own."));
+    assert_eq!(find(&items, "geo.n").ty.as_deref(), Some("string"));
+}
+
+#[test]
+fn what_a_table_in_a_module_takes_is_followed() {
+    let (items, _) = extract(&[
+        (
+            "src/geo/init.lua",
+            "local M = {}\nlocal i = require(\"geo._impl\")\n\
+             M.t = { a = require(\"geo.round\").area, area = i.area, Hid = i.Hid, no = require(\"ext\").no,\n\
+             \x20 --- Said.\n  yes = require(\"ext\").yes, in_it = { n = i.n } }\nreturn M\n",
+        ),
+        ROUND,
+        IMPL,
+    ]);
+    assert_eq!(
+        leads_to(&items, "geo.t.a").as_deref(),
+        Some("geo.round.area")
+    );
+    assert_eq!(
+        find(&items, "geo.t.area").docs.as_deref(),
+        Some("The area.")
+    );
+    assert_eq!(leads_to(&items, "geo.t.Hid").as_deref(), Some("Hid"));
+    assert_eq!(
+        find(&items, "geo.t.in_it.n").docs.as_deref(),
+        Some("How many.")
+    );
+    assert_eq!(find(&items, "geo.t.yes").docs.as_deref(), Some("Said."));
+    // Of undocumented data nothing is shown.
+    assert!(!names(&items).contains(&"geo.t.no".to_owned()));
+    let geo = find(&items, "geo");
+    assert!(geo.members.iter().any(|m| m.qualified(".") == "Hid"));
+}
+
+/// A class out of a private file, which takes from another one.
+#[test]
+fn what_is_taken_by_what_is_taken() {
+    let (items, _) = extract(&[
+        (
+            "src/geo/init.lua",
+            "return { K = require(\"geo._k\").K, L = require(\"geo._k\").L, t = require(\"geo._k\").t }\n",
+        ),
+        (
+            "src/geo/_k.lua",
+            "local M = {}\n---@class K\nM.K = {}\nM.K.area = require(\"geo._impl\").area\n\
+             M.K._no = require(\"geo._impl\").other\nM.K.B = require(\"geo.round\").Ball\n\
+             ---@class geo._k.L\nM.L = {}\nM.L.n = require(\"geo._impl\").n\n\
+             M.t = { other = require(\"geo._impl\").other }\nreturn M\n",
+        ),
+        ROUND,
+        IMPL,
+    ]);
+    assert_eq!(find(&items, "K.area").docs.as_deref(), Some("The area."));
+    assert_eq!(leads_to(&items, "K.B").as_deref(), Some("Ball"));
+    let l = find(&items, "geo.L");
+    let inner: Vec<_> = l.members.iter().map(|m| m.qualified(".")).collect();
+    assert_eq!(inner, ["geo.L.n"]);
+    assert_eq!(l.members[0].docs.as_deref(), Some("How many."));
+    assert_eq!(find(&items, "geo.t.other").kind, ItemKind::Function);
+}
+
+#[test]
+fn a_name_in_a_module_comes_before_those_in_classes_and_tables() {
+    let (items, _) = extract(&[
+        (
+            "src/geo/init.lua",
+            "local i = require(\"geo._impl\")\n---@class geo\nlocal M = {}\n---@class Z\nlocal Z = {}\n\
+             Z.area = i.area\nZ.n = i.n\nM.t = { area = i.area, n = i.n, other = i.other }\n\
+             M.area = i.area\nreturn M\n",
+        ),
+        IMPL,
+        (
+            "src/longer/name.lua",
+            "return { n = require(\"geo._impl\").n }\n",
+        ),
+    ]);
+    assert_eq!(find(&items, "geo.area").docs.as_deref(), Some("The area."));
+    assert_eq!(
+        find(&items, "longer.name.n").docs.as_deref(),
+        Some("How many.")
+    );
+    for (name, of) in [
+        ("Z.area", "geo.area"),
+        ("geo.t.area", "geo.area"),
+        ("Z.n", "longer.name.n"),
+    ] {
+        assert_eq!(leads_to(&items, name).as_deref(), Some(of), "{name}");
+    }
+    assert_eq!(find(&items, "geo.t.other").kind, ItemKind::Function);
+}

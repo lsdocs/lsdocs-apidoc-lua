@@ -221,11 +221,14 @@ impl<'a> Builder<'a> {
         let of = &scope.slots[scope.follow(id)];
         if let Some(ty) = slot.ty.or(of.ty) {
             let name = scope.types[ty].said.declares.name()?;
-            return (within == In::Module)
+            // Not in itself, as in `T.__index = T`.
+            let is_own =
+                within != In::Module && (1..=path.len()).any(|len| path[..len].join(".") == name);
+            return (within != In::Enum && !is_own)
                 .then(|| self.elsewhere(slot, path, vec![name.to_owned()]));
         }
         if let Value::Module(name) = &of.value
-            && within == In::Module
+            && within != In::Enum
         {
             return Some(self.elsewhere(slot, path, module_path(name)));
         }
@@ -233,7 +236,7 @@ impl<'a> Builder<'a> {
         let own = slot.said.as_ref().or(of.said.as_ref());
         let is_typed = |said: &Annotations| said.is_callable() || said.ty.is_some();
         if let Value::Member(module, names) = &of.value
-            && within == In::Module
+            && within != In::Enum
             && !own.is_some_and(is_typed)
         {
             let mut name = module_path(module);
@@ -446,6 +449,13 @@ fn fill(signature: &mut Signature, known: &Signature) {
     }
 }
 
+/// Makes `item`, a name for something else, one of which only that is known.
+pub(crate) fn only_a_name(item: &mut Item, kind: ItemKind) {
+    item.kind = kind;
+    item.signature = None;
+    item.reexport_of = None;
+}
+
 /// Whether something is said of `item`.
 fn is_documented(item: &Item) -> bool {
     item.docs.is_some() || item.overloads.iter().any(|o| o.docs.is_some())
@@ -507,6 +517,26 @@ fn of_function(overloads: Vec<Item>, of: &Item) -> Vec<Item> {
 /// that has some is shown, or else that of `known`.
 pub(crate) fn merge(known: &mut Item, mut other: Item) {
     let holds_others = |item: &Item| item.kind.is_type() || item.kind.is_module();
+    // What is declared here is no name of something else.
+    if known.reexport_of.is_some() != other.reexport_of.is_some()
+        && !holds_others(known)
+        && !holds_others(&other)
+    {
+        for item in [&mut *known, &mut other] {
+            if item.reexport_of.is_some() {
+                only_a_name(item, ItemKind::Field);
+            }
+        }
+        if !known.kind.is_callable() && !other.kind.is_callable() {
+            // As the one that was declared.
+            let is_variable = [&*known, &other]
+                .iter()
+                .any(|i| i.kind == ItemKind::Variable);
+            if is_variable {
+                known.kind = ItemKind::Variable;
+            }
+        }
+    }
     // A function is more than the field that declares it.
     let is_better = if known.kind.is_callable() == other.kind.is_callable() {
         !is_documented(known) && is_documented(&other)

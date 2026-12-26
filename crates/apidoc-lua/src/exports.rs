@@ -1,4 +1,5 @@
-//! What a module takes from another one: `area = require("impl").area`.
+//! What a module, or a class or a table in one, takes from another module:
+//! `area = require("impl").area`.
 //!
 //! What everyone can see where it is defined stays there, and the other
 //! names lead to it. What is in a private file is documented where a public
@@ -9,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use lsdocs_apidoc::{Item, ItemKind, Visibility};
 
-use crate::items::{REEXPORT, take_docs};
+use crate::items::{REEXPORT, only_a_name, take_docs};
 
 type Path = Vec<String>;
 
@@ -162,17 +163,30 @@ impl Moves {
         Ok(None)
     }
 
-    /// Finds what is documented where it is exported: by the shortest path
-    /// of a module, as others are links to it.
+    /// Whether `export` is a name in a class or a table, not in a module.
+    fn is_held(&self, export: &Export) -> bool {
+        let (_, holder) = export.path.split_last().unwrap_or((&String::new(), &[]));
+        let holder = self.entries.get(holder);
+        holder.is_some_and(|e| !e.kind.is_module())
+    }
+
+    /// Finds what is documented where it is exported: in the module of the
+    /// shortest path, or else in a class or table there. The other names are
+    /// links to it.
     fn decide(&mut self) {
         let mut order: Vec<usize> = (0..self.exports.len()).collect();
         order.sort_by_key(|&i| {
-            let path = &self.modules[self.exports[i].module];
-            (path.len(), path.iter().map(String::len).sum::<usize>())
+            let export = &self.exports[i];
+            let path = &self.modules[export.module];
+            let len = path.iter().map(String::len).sum::<usize>();
+            (self.is_held(export), path.len(), len)
         });
-        // Modules and types first: what is in one is documented there.
-        while self.move_all(&order, &ItemKind::is_module) || self.move_all(&order, &is_type) {}
-        self.move_all(&order, &|_| true);
+        // Modules and types first: what is in one is documented there. What
+        // moves may export more.
+        while self.move_all(&order, &ItemKind::is_module)
+            || self.move_all(&order, &is_type)
+            || self.move_all(&order, &|_| true)
+        {}
     }
 
     /// Moves those that are exported and `wanted`. Whether there are any.
@@ -183,7 +197,8 @@ impl Moves {
             let Some(target) = &export.target else {
                 continue;
             };
-            if !export.is_open || !self.shown.contains(&export.module) || self.is_shown(target) {
+            let is_open = export.is_open && self.shown.contains(&export.module);
+            if !is_open && !self.is_shown_elsewhere(&export.path) || self.is_shown(target) {
                 continue;
             }
             let Some(entry) = self
@@ -201,7 +216,8 @@ impl Moves {
             }
             let by = self.path_of(&export.path);
             let is_taken = by != *target && self.entries.get(&by).is_some_and(|e| e.rank() == 2);
-            if entry.kind.is_module() && is_taken {
+            // A class or a table holds no modules.
+            if entry.kind.is_module() && (is_taken || self.is_held(export)) {
                 continue;
             }
             let is_apart = is_taken || !target.starts_with(&self.modules[entry.module]);
@@ -222,15 +238,19 @@ impl Moves {
     /// Whether the item at `path` is public, there or where it goes.
     fn is_shown(&self, path: &Path) -> bool {
         let is_open = |e: &Entry| e.is_open && self.shown.contains(&e.module);
+        self.entries.get(path).is_some_and(is_open) || self.is_shown_elsewhere(path)
+    }
+
+    /// Whether the item at `path` goes elsewhere, and is public there.
+    fn is_shown_elsewhere(&self, path: &Path) -> bool {
         let is_public = |path: &[String]| {
             let entry = self.entries.get(path);
             entry.is_none_or(|e| e.visibility == Visibility::Public)
         };
-        self.entries.get(path).is_some_and(is_open)
-            || self.step(path).is_some_and(|(len, _)| {
-                // And so is what it is in there.
-                (len + 1..=path.len()).all(|len| is_public(&path[..len]))
-            })
+        self.step(path).is_some_and(|(len, _)| {
+            // And so is what it is in there.
+            (len + 1..=path.len()).all(|len| is_public(&path[..len]))
+        })
     }
 
     /// The part of `path` that goes elsewhere, and where to.
@@ -277,6 +297,7 @@ impl Moves {
         }
         for module in modules.iter_mut() {
             self.settle(module, &mut arriving);
+            module.members.append(&mut arriving.types);
         }
         let mut names: Vec<Item> = Vec::new();
         for module in modules.iter_mut() {
@@ -320,14 +341,7 @@ impl Moves {
             if *to != member.path && !names.contains(&member.path) {
                 item.members.push(name_for(&member, to));
             }
-            let from = member.path.clone();
-            rebase(&mut member, &from, to);
             member.visibility = Visibility::Public;
-            // In a module, whatever it was in.
-            if matches!(member.kind, ItemKind::Field | ItemKind::Variant) {
-                member.kind = ItemKind::Variable;
-                member.construct = None;
-            }
             arriving.items.insert(by, member);
         }
     }
@@ -335,7 +349,14 @@ impl Moves {
     /// Makes the names in `item` lead to what they stand for, and puts what
     /// is documented by one there.
     fn settle(&self, item: &mut Item, arriving: &mut Arriving<'_>) {
+        // Of data, by what it is in.
+        let data = match item.kind {
+            ItemKind::Class => ItemKind::Field,
+            _ => ItemKind::Variable,
+        };
+        let is_table = !item.kind.is_module() && !is_type(&item.kind);
         for mut member in std::mem::take(&mut item.members) {
+            self.settle(&mut member, arriving);
             let is_name = member.reexport_of.is_some();
             let target = arriving.targets.get(&member.path).filter(|_| is_name);
             let Some(target) = target.cloned() else {
@@ -343,11 +364,11 @@ impl Moves {
                 continue;
             };
             let Some((target, is_moved)) = target else {
-                // Only the name is known.
-                member.kind = ItemKind::Variable;
-                member.signature = None;
-                member.reexport_of = None;
-                item.members.push(member);
+                // Only the name is known. In a table that is not worth one.
+                if !is_table || member.docs.is_some() || !member.members.is_empty() {
+                    only_a_name(&mut member, data.clone());
+                    item.members.push(member);
+                }
                 continue;
             };
             if let Some(field) = arriving.whole.get_mut(&member.path) {
@@ -356,6 +377,14 @@ impl Moves {
             }
             if let Some(mut new) = arriving.items.remove(&member.path) {
                 let is_type = is_type(&new.kind);
+                self.settle(&mut new, arriving);
+                if matches!(
+                    new.kind,
+                    ItemKind::Field | ItemKind::Variant | ItemKind::Variable
+                ) {
+                    new.kind = data.clone();
+                    new.construct = None;
+                }
                 // What the module adds to it.
                 for mut own in std::mem::take(&mut member.members) {
                     rebase(&mut own, &member.path, &new.path);
@@ -370,16 +399,22 @@ impl Moves {
                     new.extra.append(&mut member.extra);
                     new.sections.append(&mut member.sections);
                 }
-                item.members.push(new);
+                let from = new.path.clone();
+                rebase(&mut new, &from, &self.path_of(&from));
                 if !is_type {
+                    item.members.push(new);
                     continue;
+                }
+                // Types are in modules, whatever holds them.
+                if item.kind.is_module() {
+                    item.members.push(new);
+                } else {
+                    arriving.types.push(new);
                 }
             }
             if !member.members.is_empty() {
                 // More than a name.
-                member.kind = ItemKind::Variable;
-                member.signature = None;
-                member.reexport_of = None;
+                only_a_name(&mut member, data.clone());
                 item.members.push(member);
                 continue;
             }
@@ -402,6 +437,8 @@ struct Arriving<'m> {
     targets: HashMap<&'m Path, Option<(Path, bool)>>,
     /// The names of whole modules, with the field each was once found.
     whole: HashMap<&'m Path, Option<Item>>,
+    /// The types out of the names in classes and tables.
+    types: Vec<Item>,
 }
 
 /// The name `item` had, for what is at `to` now.

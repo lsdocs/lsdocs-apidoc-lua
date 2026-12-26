@@ -244,14 +244,15 @@ fn put_together(mut read: Vec<Module>) -> Vec<Item> {
             left.push((at, item));
         }
         module.members.extend(left);
-        for (_, item) in &mut module.members {
-            // By their names.
-            if let Some([name]) = item.reexport_of.as_deref()
-                && types.contains(name)
-            {
-                item.reexport_of = Some(path_of(name, &classes, &modules));
-            }
-        }
+    }
+    // By their names.
+    let by_name = |name: &String| {
+        let is_type = types.contains(name);
+        is_type.then(|| path_of(name, &classes, &modules))
+    };
+    let members = read.iter_mut().flat_map(|m| &mut m.members);
+    for item in members.map(|(_, item)| item).chain(&mut more) {
+        find_names(item, &by_name);
     }
     let mut out: Vec<Item> = Vec::new();
     for module in read {
@@ -295,6 +296,18 @@ fn put_together(mut read: Vec<Module>) -> Vec<Item> {
         targets.link(item, &[]);
     }
     out
+}
+
+/// Gives the names in `item`, itself included, of types the paths of these.
+fn find_names(item: &mut Item, by_name: &dyn Fn(&String) -> Option<Vec<String>>) {
+    if let Some([name]) = item.reexport_of.as_deref()
+        && let Some(path) = by_name(name)
+    {
+        item.reexport_of = Some(path);
+    }
+    for member in &mut item.members {
+        find_names(member, by_name);
+    }
 }
 
 /// `item` with those of `left` whose paths are in its own.
