@@ -155,17 +155,63 @@ if a blank line follows it, and so is one with `@module`. The text is Markdown.
 | `@release`, `@fixme`, `@warning` | under these names |
 | `@local`, `@private` | the item is private |
 | `@{name}`, `@{name\|text}` | a link to the documentation of `name` |
-| `@export`, `@alias`, `@pragma`, `@set`, `@static`, `@constructor`, `@classmethod`, `@charset`, `@include`, `@comment` | nothing |
+| `@module name`, `@script name` | the module of the file, under that name |
+| `@submodule name` | more of the module `name` of another file |
+| `@classmod Name` | a class, which is what the file returns |
+| `@section name` | a [group](#ldocs-sections) |
+| `@type Name` | a class of the module, `shapes.Name` |
+| `@within name` | the group the item is in, whatever section or type it is in |
+| `@table name`, `@field name`, `@tfield ty name` | a variable, and what is in it |
+| `@function name`, `@lfunction name` | a function, private with `@lfunction` |
+| `@static`, `@constructor` | a function in a `@type` that is no method |
+| `@alias name` | the table the module is in, if the file does not return it |
+| `@export`, `@pragma`, `@set`, `@classmethod`, `@annotation`, `@charset`, `@include`, `@comment` | nothing |
 | any other, such as `@author` or `@group` | as the `jsdoc` style reads it |
 
 - `?string` is shown as `string?`, and `?string|number` as `string|number`. Other
   types are shown as they are written.
-- Not read yet: `@section`, `@type`, `@factory`, `@topic`, `@example` and `@file`,
-  nor the comments they are in; `@function`, `@lfunction`, `@table`, `@field`, `@tfield`,
-  `@annotation`, `@class`, `@name`, `@within`; and the names in `@module`,
-  `@script`, `@classmod` and `@submodule`.
+- What is documented after a `@type`, up to the next `@section` or `@type` or a
+  `@type end`, is in the class, and so is what the code puts in the table of
+  that name.
+- A comment that names its item (`@function area`, `@table options`) is of that
+  name even if no code there has it. `M.` before the name is left out.
+- With no tag for them, a comment beside a parameter or a field of a documented
+  function or table is its text, and what is before a colon its type:
+
+  ```lua
+  --- Scales a shape.
+  function M.scale(
+    s, -- Square: the shape
+    by -- number: how much
+  ) end
+  ```
+
+  Any one word before a colon is a type, as in LDoc.
+- `@function` over a local function of that name, and `@table` over a table, have
+  the parameters and the fields of that.
+- A local function that the file exports at its end is in the section it is
+  written in.
+- A file that returns nothing is a module of its documented globals. The name in
+  `module("shapes")` is the module's.
+- Comments with `@factory`, `@topic`, `@example` or `@file` are not read.
 - `config.ld` is not read, so there are no tags of a project's own, nor the
   colon style (`string: name`). A name in backticks is no link.
+
+### LDoc's sections
+
+A `@section` puts all items up to the next one, or up to `@section end`, in a
+group:
+
+```lua
+--- Converting shapes.
+-- These make a new shape.
+-- @section convert
+```
+
+The first word after the tag is the name of the group, as in
+`lua:auto-group`. The first sentence is its title, and the rest its text;
+both are shown with the group. `@within` takes the name of a section, or its
+title. Another name is a group too, without a title.
 
 ## The `lua` domain
 
@@ -287,5 +333,4 @@ field's key (`[Mode]`) stay text.
 - Of a file with a mistake in its code, what the parser cannot make out is
   left out, with a warning. For a missing `end`, that is at the end of the
   file.
-- Of LDoc's comments, those of functions are read, and only the text of others:
-  see [LDoc](#ldoc).
+- Of LDoc's tags, some are not read: see [LDoc](#ldoc).

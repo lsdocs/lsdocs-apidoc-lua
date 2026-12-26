@@ -94,6 +94,35 @@ pub(crate) fn marked_text(ty: &str) -> String {
     out
 }
 
+/// Gives the names of types in `item` and all in it their whole ones: that of
+/// a type in what they are in, or in what that is in, if `is_type` knows it.
+pub(crate) fn qualify(item: &mut Item, is_type: &dyn Fn(&str) -> bool) {
+    let path = item.path.join(".");
+    each_type(item, &mut |text| {
+        let mut names = Vec::new();
+        linked(text, |name| {
+            names.push(name.to_owned());
+            None
+        });
+        names.sort_unstable();
+        names.dedup();
+        for name in names {
+            let mut around = Some(path.as_str());
+            while let Some(within) = around {
+                let whole = format!("{within}.{name}");
+                if is_type(&whole) {
+                    *text = text.replace(&mark(&name, &name), &mark(whole, &name));
+                    break;
+                }
+                around = within.rsplit_once('.').map(|(before, _)| before);
+            }
+        }
+    });
+    for one in item.overloads.iter_mut().chain(&mut item.members) {
+        qualify(one, is_type);
+    }
+}
+
 /// Where types are documented.
 pub(crate) struct Targets<'a> {
     /// The names of those the project declares.
@@ -154,9 +183,13 @@ fn name_of(generic: &str) -> String {
 
 /// Takes the marks off the types of `item`.
 fn clean(item: &mut Item) {
-    let clean = |text: &mut String| *text = plain(text);
-    item.ty.iter_mut().for_each(clean);
-    item.bases.iter_mut().for_each(clean);
+    each_type(item, &mut |text| *text = plain(text));
+}
+
+/// Changes each text of `item` with types in it.
+fn each_type(item: &mut Item, change: &mut dyn FnMut(&mut String)) {
+    item.ty.iter_mut().for_each(&mut *change);
+    item.bases.iter_mut().for_each(&mut *change);
     if let Some(Signature {
         generics,
         params,
@@ -164,9 +197,10 @@ fn clean(item: &mut Item) {
         ..
     }) = &mut item.signature
     {
-        generics.iter_mut().for_each(clean);
-        returns.iter_mut().for_each(clean);
-        params.iter_mut().flat_map(|p| &mut p.ty).for_each(clean);
+        generics.iter_mut().for_each(&mut *change);
+        returns.iter_mut().for_each(&mut *change);
+        let params = params.iter_mut().flat_map(|p| &mut p.ty);
+        params.for_each(change);
     }
 }
 

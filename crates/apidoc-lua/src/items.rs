@@ -138,7 +138,16 @@ impl<'a> Builder<'a> {
             }
             let table = ty.slot.map(|id| self.scope.follow(id));
             let members = match item.kind {
-                ItemKind::Class => self.class_members(&item.path, &said.fields, table),
+                ItemKind::Class => {
+                    let mut all =
+                        table.map_or_else(Vec::new, |t| self.members(t, &item.path, In::Class));
+                    for id in &ty.more {
+                        let mut path = item.path.clone();
+                        path.push(self.scope.slots[*id].name.clone());
+                        all.extend(self.member(*id, path, In::Class));
+                    }
+                    self.with_fields(&item.path, &said.fields, all, &ItemKind::Field)
+                }
                 ItemKind::Enum => {
                     if said.is_key {
                         item.extra.insert("key".to_owned(), String::new());
@@ -156,24 +165,26 @@ impl<'a> Builder<'a> {
         out
     }
 
-    /// The members of a class with the annotated `fields` and the `table`.
-    fn class_members(
-        &mut self,
+    /// The members of the class or table at `path`, `assigned` in the code,
+    /// with the annotated `fields`, each a `kind`.
+    fn with_fields(
+        &self,
         path: &[String],
         fields: &[FieldDoc],
-        table: Option<SlotId>,
+        assigned: Vec<Placed>,
+        kind: &ItemKind,
     ) -> Vec<Placed> {
-        let assigned = table.map_or_else(Vec::new, |t| self.members(t, path, In::Class));
         let mut out: Vec<Placed> = Vec::new();
         for field in fields {
             let mut path = path.to_vec();
             path.push(field.name.clone());
-            let mut item = Item::new(ItemKind::Field, path);
+            let mut item = Item::new(kind.clone(), path);
             item.location = Some((self.location)(field.at));
             item.visibility = field.visibility.unwrap_or(by_name(&field.name));
             item.ty = Some(field.ty.clone()).filter(|t| !t.is_empty());
             // For the function it may be given.
             item.signature.clone_from(&field.signature);
+            item.value.clone_from(&field.default);
             if field.optional {
                 item.extra.insert("optional".to_owned(), String::new());
             }
@@ -205,6 +216,9 @@ impl<'a> Builder<'a> {
         self.reading.push(table);
         let mut out = Vec::new();
         for id in &self.scope.slots[table].fields {
+            if self.scope.moved.contains(id) {
+                continue;
+            }
             let mut path = path.to_vec();
             path.push(self.scope.slots[*id].name.clone());
             out.extend(self.member(*id, path, within));
@@ -257,7 +271,7 @@ impl<'a> Builder<'a> {
             return Some((at, item));
         }
         // Its own comment, or that of what it stands for.
-        let origin = if slot.said.is_some() { slot } else { of };
+        let origin = scope.origin(id);
         let said = origin.said.as_ref();
         let params = match &of.value {
             Value::Function(params) => Some(params.as_slice()),
@@ -280,7 +294,28 @@ impl<'a> Builder<'a> {
         }
         // Those of a class are its own.
         if !is_function && is_table && of.ty.is_none() {
-            let members = self.members(scope.follow(id), &item.path, In::Table);
+            let mut members = self.members(scope.follow(id), &item.path, In::Table);
+            // All it had is in a type.
+            let is_left = |field: &SlotId| !scope.moved.contains(field);
+            if !of.is_declared
+                && said.is_none()
+                && !of.fields.is_empty()
+                && !of.fields.iter().any(is_left)
+            {
+                return None;
+            }
+            if let Some(said) = said.filter(|_| scope.is_ldoc()) {
+                let kind = ItemKind::Variable;
+                members = self.with_fields(&item.path, &said.fields, members, &kind);
+                // Those the code says nothing of are not among its own.
+                for (_, member) in members.iter_mut().filter(|(_, m)| m.value.is_none()) {
+                    let own = of.fields.iter().map(|field| &scope.slots[*field]);
+                    let own = own.into_iter().find(|slot| slot.name == member.name());
+                    if let Some(Value::Literal(value)) = own.map(|slot| &slot.value) {
+                        member.value = Some(value.clone());
+                    }
+                }
+            }
             item.members = in_order(members);
         }
         if within == In::Table && !is_function && said.is_none() && item.members.is_empty() {
@@ -294,6 +329,7 @@ impl<'a> Builder<'a> {
         };
         item.location = Some((self.location)(place.at));
         item.visibility = by_name(&slot.name);
+        item.groups = scope.groups(said, origin.at);
         if let Some(said) = said {
             self.describe(&mut item, said);
         }
@@ -313,6 +349,7 @@ impl<'a> Builder<'a> {
         let mut item = Item::new(ItemKind::Other(REEXPORT.to_owned()), path);
         item.location = Some((self.location)(slot.at));
         item.visibility = by_name(&slot.name);
+        item.groups = self.scope.groups(slot.said.as_ref(), slot.at);
         if let Some(said) = &slot.said {
             self.describe(&mut item, said);
         }
