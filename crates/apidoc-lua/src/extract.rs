@@ -3,14 +3,16 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use emmylua_parser::{LuaAstNode, LuaComment, LuaLanguageLevel, LuaParser, ParserConfig};
+use emmylua_parser::{
+    LuaAstNode, LuaComment, LuaLanguageLevel, LuaParseErrorKind, LuaParser, ParserConfig,
+};
 use lsdocs_apidoc::{Item, ItemKind, Location, Visibility};
 use lsdocs_apidoc_plugin::{Extracted, Run};
 use lsdocs_plugin_sdk::protocol::Diagnostic;
 
 use crate::annotations::ldoc;
 use crate::exports::Moves;
-use crate::files::{self, Entry, LuaFile, Written};
+use crate::files::{self, LuaFile, Paths, Written};
 use crate::items::{Builder, Placed, in_order, merge, take_docs};
 use crate::links::{self, Targets};
 use crate::problem;
@@ -20,7 +22,7 @@ use crate::scope::Scope;
 /// version `level` of Lua. Reports progress per file through `run`, and is
 /// `Err` once it is cancelled.
 pub(crate) fn extract(
-    paths: &[Entry],
+    paths: &Paths,
     level: LuaLanguageLevel,
     root: &Path,
     run: &Run,
@@ -165,9 +167,10 @@ fn module(
     let tree = LuaParser::parse(&text, ParserConfig::with_level(level));
     let root = tree.get_red_root();
     let comments: Vec<LuaComment> = root.descendants().filter_map(LuaComment::cast).collect();
-    let is_broken = report(&source, &tree, &comments, file.written, problems);
+    let written = file.written.unwrap_or_default();
+    let is_broken = report(&source, &tree, &comments, written, problems);
     let block = tree.get_chunk_node().get_block();
-    let scope = Scope::read(block.as_ref(), &comments, &text, file.written, is_broken);
+    let scope = Scope::read(block.as_ref(), &comments, &text, written, is_broken);
     let named = scope.meta.clone().flatten().filter(|name| name != "_");
     let path = named.as_ref().map_or_else(
         || file.module.clone(),
@@ -197,7 +200,7 @@ fn module(
         members,
         types,
         returned,
-        hint: hint(&source, &comments).filter(|_| file.written == Written::LuaCats),
+        hint: hint(&source, &comments).filter(|_| file.written.is_none()),
     }
 }
 
@@ -459,11 +462,16 @@ fn report(
     let mut lines = Vec::new();
     let mut is_code_reported = false;
     for error in tree.get_errors() {
+        // LDoc's tags are none of the parser's.
+        if written == Written::Ldoc && error.kind == LuaParseErrorKind::DocError {
+            continue;
+        }
         let mut at = usize::from(error.range.start());
-        let in_comment = comments.iter().any(|c| {
-            let range = c.get_range();
-            range.start() <= error.range.start() && error.range.start() <= range.end()
-        });
+        let in_comment = written == Written::LuaCats
+            && comments.iter().any(|c| {
+                let range = c.get_range();
+                range.start() <= error.range.start() && error.range.start() <= range.end()
+            });
         if in_comment {
             // Something is missing at the end of a line, not at the start
             // of the one after.
@@ -474,8 +482,7 @@ fn report(
             }
         }
         let line = source.line(at);
-        if in_comment && (written == Written::Ldoc || lines.contains(&line)) {
-            // LDoc's tags are none of the parser's.
+        if in_comment && lines.contains(&line) {
             continue;
         }
         if in_comment {

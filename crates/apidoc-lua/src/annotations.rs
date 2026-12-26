@@ -100,6 +100,19 @@ pub(crate) struct Annotations {
     pub modifiers: Vec<String>,
     pub version: Option<String>,
     pub extra: BTreeMap<String, String>,
+    pub place: Place,
+}
+
+/// What code a comment is of.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// That right after it, or beside it.
+    #[default]
+    Beside,
+    /// The next, even after blank lines.
+    Next,
+    /// None: it is of the module.
+    Module,
 }
 
 impl Annotations {
@@ -108,6 +121,7 @@ impl Annotations {
         *self
             == Self {
                 at: self.at,
+                place: self.place,
                 ..Self::default()
             }
     }

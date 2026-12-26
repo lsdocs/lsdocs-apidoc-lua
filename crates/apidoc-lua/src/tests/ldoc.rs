@@ -347,3 +347,130 @@ fn tags_of_ldoc_without_the_setting() {
     let text = "--- Like `@tparam`, and\n--- ```\n--- @tparam x\n--- ```\nlocal M = {}\nreturn M";
     assert_eq!(extract(&[("src/a.lua", text)]).1, [""; 0]);
 }
+
+#[test]
+fn a_fence_on_the_line_of_a_tag() {
+    let comment = "--- F.\n-- @usage ```lua\n-- @f()\n-- ```\n-- @tparam int a A.\n-- @treturn int";
+    assert_eq!(signature_with(comment, "a"), "m.f(a: int): int");
+    assert_eq!(
+        docs(comment, "a"),
+        "F.\n\n@param a A.\n@example\n```lua\n@f()\n```"
+    );
+}
+
+#[test]
+fn a_block_closed_after_dashes() {
+    for comment in [
+        "--[[--\nF text.\n--]]",
+        "--[[-- F text. --]]",
+        "--[[--\nF text.\n----]]",
+    ] {
+        assert_eq!(docs(comment, ""), "F text.", "{comment}");
+    }
+    assert_eq!(
+        docs("--[[--\nF.\n@tparam int a the a\n--]]", "a"),
+        "F.\n\n@param a the a"
+    );
+}
+
+#[test]
+fn mistakes_in_code_are_reported() {
+    for source in [
+        "local M = {}\n--[[-- F.\nfunction M.f() end\nreturn M",
+        "local x = -- foo",
+        "local t = { 1, 2 -- two",
+    ] {
+        let problems = read(source).1;
+        assert_eq!(problems.len(), 1, "{source}");
+        assert!(!problems[0].contains("annotation"), "{problems:?}");
+    }
+    assert_eq!(
+        read("--- F.\n-- @param\n-- @type\nlocal M = {}\nreturn M").1,
+        [""; 0]
+    );
+}
+
+#[test]
+fn an_entry_that_says_nothing_is_read_as_the_one_around_it() {
+    let ldoc = "local M = {}\n--- F.\n-- @string a\nfunction M.f(a) end\nreturn M";
+    for paths in [
+        json!([{"path": "./", "annotations": "ldoc"}, "src/old"]),
+        json!([{"path": "src", "annotations": "ldoc"}, {"path": "src/old", "doc_format": "rst"}]),
+        json!(["src", {"path": "src", "annotations": "ldoc"}]),
+    ] {
+        let found = extract_with(&[("src/old/a.lua", ldoc)], &json!({"paths": paths})).unwrap();
+        let shown = signatures(&found.items);
+        assert!(shown[0].ends_with("a.f(a: string)"), "{paths}: {shown:?}");
+    }
+}
+
+#[test]
+fn no_hint_if_the_setting_is_there() {
+    let source = "---@section F\nlocal M = {}\nreturn M";
+    for settings in [
+        json!({"paths": ["src"], "annotations": "luacats"}),
+        json!({"paths": [{"path": "src", "annotations": "luacats"}]}),
+    ] {
+        let found = extract_with(&[("src/a.lua", source)], &settings).unwrap();
+        assert_eq!(messages(&found), [""; 0]);
+    }
+}
+
+#[test]
+fn the_text_of_a_module_over_code() {
+    let source = "--- Shapes.\n-- @module m\nlocal util = require 'util'\n\n\
+                  local M = {}\nM.util = util\nreturn M";
+    let (items, _) = read(source);
+    assert_eq!(items[0].docs.as_deref(), Some("Shapes."));
+    assert_eq!(find(&items, "m.util").docs, None);
+}
+
+#[test]
+fn a_blank_line_before_the_code() {
+    let source = "--- M.\n\nlocal M = {}\n--- F.\n\nfunction M.f() end\n\
+                  --- Not here.\n-- @function g\n\nfunction M.h() end\nreturn M";
+    let (items, _) = read(source);
+    assert_eq!(items[0].docs.as_deref(), Some("M."));
+    assert_eq!(find(&items, "m.f").docs.as_deref(), Some("F."));
+    assert_eq!(find(&items, "m.h").docs, None);
+}
+
+#[test]
+fn text_that_looks_like_something_else() {
+    assert_eq!(docs("--- F @{} y @{ } z.", ""), "F @{} y @{ } z.");
+    // Not the type of it.
+    assert_eq!(
+        docs("--- F.\n-- @return {x, y} it", ""),
+        "F.\n\n@returns \\{x, y} it"
+    );
+    assert_eq!(
+        docs("--- F.\n-- @raise {code} bad", ""),
+        "F.\n\n@throws \\{code} bad"
+    );
+    let comment = "--- F.\n-- @treturn[18446744073709551615] int\n-- @error why";
+    assert_eq!(function(comment, "").1.len(), 1);
+}
+
+#[test]
+fn many_references_know_their_place() {
+    let head: String = (0..11).map(|i| format!("-- \u{e9} @{{h{i}}}\n")).collect();
+    let source = format!(
+        "local M = {{}}\n---\n{head}-- @param a \u{e9} @{{first}} then @{{second}} end\n\
+         function M.f(a) end\nreturn M"
+    );
+    let (items, _) = read(&source);
+    let item = find(&items, "m.f");
+    let docs = item.docs.as_deref().unwrap();
+    assert_eq!(item.docs_nodes.len(), 13);
+    for (i, node) in item.docs_nodes.iter().enumerate() {
+        let token = lsdocs_apidoc::placeholder(i);
+        let at = docs.find(&token).unwrap() as u32;
+        let end = at + token.len() as u32;
+        let span = item.docs_map.iter().find(|s| s.text == [at, end]).unwrap();
+        let [from, to] = span.source.map(|b| b as usize);
+        assert_eq!(source[from..to], node.original);
+    }
+    let end = docs.find(" end").unwrap() as u32;
+    let span = item.docs_map.iter().find(|s| s.text[0] == end).unwrap();
+    assert!(source[span.source[0] as usize..].starts_with(" end"));
+}

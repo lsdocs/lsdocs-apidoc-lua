@@ -5,7 +5,7 @@ use emmylua_parser::{LuaAstNode, LuaComment};
 use lsdocs_apidoc::marks::mark;
 use lsdocs_apidoc::{DocNode, Param, Visibility};
 
-use super::{Comment, DocText, Line, dedent, opened_fence, param, range_of};
+use super::{Comment, DocText, Line, Place, dedent, opened_fence, param, range_of};
 
 /// The tags no other annotations have.
 const ONLY_LDOC: [&str; 6] = [
@@ -188,6 +188,11 @@ fn lines<'s>(comment: &LuaComment, source: &'s str) -> Vec<Line<'s>> {
         if let Some(level) = super::long_comment(line.text) {
             let opened = line.cut(level.len() + 4);
             let end = format!("]{level}]");
+            // `--]]` closes it too.
+            let before = |line: &'s str| match line.trim_end() {
+                text if text.ends_with("--") => text.trim_end_matches('-').trim_end(),
+                _ => line,
+            };
             let is_doc = opened.text.starts_with('-');
             let first = opened.cut(dashes(opened.text));
             let mut inner = Vec::new();
@@ -195,7 +200,7 @@ fn lines<'s>(comment: &LuaComment, source: &'s str) -> Vec<Line<'s>> {
             while let Some(line) = now {
                 if let Some(until) = line.text.find(&end) {
                     inner.push(Line {
-                        text: &line.text[..until],
+                        text: before(&line.text[..until]),
                         ..line
                     });
                     break;
@@ -237,8 +242,10 @@ fn tagged(lines: Vec<Line<'_>>) -> (Vec<Line<'_>>, Vec<Tag<'_>>) {
     let mut tags: Vec<Tag> = Vec::new();
     let mut fence: Option<(char, usize)> = None;
     for line in lines {
-        let text = line.text.trim();
         let is_code = fence.is_some();
+        let tag = Tag::read(line).filter(|_| !is_code);
+        // A tag's own line may open one.
+        let text = tag.as_ref().map_or(line.text.trim(), |tag| tag.own.text);
         match fence {
             Some((mark, len)) => {
                 if text.len() >= len && text.chars().all(|c| c == mark) {
@@ -247,7 +254,7 @@ fn tagged(lines: Vec<Line<'_>>) -> (Vec<Line<'_>>, Vec<Tag<'_>>) {
             }
             None => fence = opened_fence(text),
         }
-        match Tag::read(line).filter(|_| !is_code) {
+        match tag {
             Some(tag) => tags.push(tag),
             None => tags
                 .last_mut()
@@ -272,6 +279,19 @@ struct Value<'s> {
     text: Vec<Line<'s>>,
 }
 
+/// What code the comment with `tags` is of.
+fn place(tags: &[Tag<'_>]) -> Place {
+    let has = |names: &[&str]| tags.iter().any(|tag| names.contains(&tag.name));
+    if has(&["module", "script", "classmod", "submodule"]) {
+        Place::Module
+    } else if has(&["function", "lfunction", "table", "annotation"]) {
+        // It may be of none.
+        Place::Beside
+    } else {
+        Place::Next
+    }
+}
+
 /// What `comment`, of `source`, says.
 pub(crate) fn read(comment: &LuaComment, source: &str) -> Comment {
     let (head, tags) = tagged(lines(comment, source));
@@ -280,6 +300,7 @@ pub(crate) fn read(comment: &LuaComment, source: &str) -> Comment {
     }
     let mut said = super::Annotations {
         at: range_of(comment.syntax()).0,
+        place: place(&tags),
         ..super::Annotations::default()
     };
     let mut body = DocText::default();
@@ -339,7 +360,7 @@ pub(crate) fn read(comment: &LuaComment, source: &str) -> Comment {
             "error" => {
                 returns_at.get_or_insert(texts.len());
                 let last = returned.iter().map(|v| v.group).max().unwrap_or(1);
-                let group = tag.group().unwrap_or(last + 1);
+                let group = tag.group().unwrap_or(last.saturating_add(1));
                 let value = |ty: &str, text| Value {
                     group,
                     ty: Some(ty.to_owned()),
@@ -348,7 +369,7 @@ pub(crate) fn read(comment: &LuaComment, source: &str) -> Comment {
                 returned.push(value("nil", Vec::new()));
                 returned.push(value("string", tag.text(tag.own)));
             }
-            "raise" => add("@throws ", tag.own),
+            "raise" => add(&untyped("@throws ", &tag.text(tag.own)), tag.own),
             "see" => add("@see ", tag.own),
             "release" => add("@Release ", tag.own),
             "fixme" => add("@Fixme ", tag.own),
@@ -430,7 +451,7 @@ fn returns_text(groups: &[Vec<&Value<'_>>]) -> DocText {
     };
     match groups {
         [group] if group.len() == 1 => {
-            docs.add(" ");
+            docs.add(&untyped(" ", &group[0].text));
             add(&mut docs, group[0], "");
         }
         [group] => {
@@ -460,6 +481,12 @@ fn returns_text(groups: &[Vec<&Value<'_>>]) -> DocText {
     docs
 }
 
+/// `start` for `lines`, whose first brace would be of a type after it.
+fn untyped(start: &str, lines: &[Line<'_>]) -> String {
+    let has_brace = lines.first().is_some_and(|l| l.text.starts_with('{'));
+    format!("{start}{}", if has_brace { "\\" } else { "" })
+}
+
 /// `start` and the text `lines` after it.
 fn text_of(start: &str, lines: &[Line<'_>]) -> DocText {
     let mut docs = DocText::default();
@@ -476,7 +503,9 @@ fn text_of(start: &str, lines: &[Line<'_>]) -> DocText {
 fn usage(tag: &Tag<'_>) -> DocText {
     let lines = tag.text(tag.own);
     if lines.iter().any(|l| opened_fence(l.text.trim()).is_some()) {
-        return text_of("@example ", &lines);
+        // The text on the tag's line would be a title.
+        let is_first = opened_fence(lines[0].text.trim()).is_some();
+        return text_of(if is_first { "@example\n" } else { "@example " }, &lines);
     }
     let mut docs = DocText::default();
     docs.add("@example\n```lua\n");
@@ -511,6 +540,8 @@ fn add_references(docs: &mut DocText, lines: &[Line<'_>], indent: &str) {
                 docs.add("@{");
                 docs.copy(name, at + 3);
                 docs.add("}");
+            } else if inner.split('|').next().is_none_or(|t| t.trim().is_empty()) {
+                docs.copy(original, at);
             } else {
                 let (target, title) = match inner.split_once('|') {
                     Some((target, title)) => (target, Some(title.trim().to_owned())),

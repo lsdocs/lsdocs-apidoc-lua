@@ -121,8 +121,9 @@ annotations = "ldoc"
 paths = ["src", { path = "src/old", annotations = "ldoc" }]
 ```
 
-A file whose comments have a tag only LDoc has (`@tparam`, `@treturn`,
-`@section`, ...) is reported if they are not read so.
+A path in another with no `annotations` of its own is read as the one around
+it. Where no setting says, a file whose comments have a tag only LDoc has
+(`@tparam`, `@treturn`, `@section`, ...) is reported.
 
 ```lua
 --- Scales a shape. See @{area|its area}.
@@ -138,8 +139,9 @@ function M.scale(s, by) end
 is `shapes.scale(s: Square, by: number = 2): Square`, and another signature that
 returns `(nil, string)`.
 
-A comment is `---` and all the lines after it, or `--[[-- ... ]]`. Its text is
-Markdown.
+A comment is `---` and all the lines after it, or `--[[-- ... ]]`, and there may
+be blank lines between it and its code. The first one of a file is of the module
+if a blank line follows it, and so is one with `@module`. The text is Markdown.
 
 | Tag | Shown as |
 | --- | --- |
@@ -159,8 +161,9 @@ Markdown.
 - `?string` is shown as `string?`, and `?string|number` as `string|number`. Other
   types are shown as they are written.
 - Not read yet: `@section`, `@type`, `@factory`, `@topic`, `@example` and `@file`,
-  nor the comments they are in; and `@function`, `@table`, `@field`, `@within`, and
-  the names in `@module`, `@classmod` and `@submodule`.
+  nor the comments they are in; `@function`, `@lfunction`, `@table`, `@field`, `@tfield`,
+  `@annotation`, `@class`, `@name`, `@within`; and the names in `@module`,
+  `@script`, `@classmod` and `@submodule`.
 - `config.ld` is not read, so there are no tags of a project's own, nor the
   colon style (`string: name`). A name in backticks is no link.
 
