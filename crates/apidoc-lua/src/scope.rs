@@ -9,7 +9,8 @@ use emmylua_parser::{
     LuaTableExpr, LuaTokenKind, LuaVarExpr, UnaryOperator,
 };
 
-use crate::annotations::{Annotations, Declares, read};
+use crate::annotations::{Annotations, Declares, Place, ldoc, read};
+use crate::files::Written;
 
 /// How many names may stand for one another in a row.
 const DEPTH: usize = 32;
@@ -79,6 +80,20 @@ struct Noted {
     is_used: bool,
 }
 
+impl Noted {
+    fn has_text(&self) -> bool {
+        self.said.is_some() || !self.types.is_empty()
+    }
+
+    fn place(&self) -> Option<Place> {
+        self.said.as_ref().map(|said| said.place)
+    }
+
+    fn is_of_module(&self) -> bool {
+        self.place() == Some(Place::Module)
+    }
+}
+
 /// The names of a file.
 #[derive(Debug, Default)]
 pub(crate) struct Scope<'s> {
@@ -98,11 +113,13 @@ pub(crate) struct Scope<'s> {
 
 impl<'s> Scope<'s> {
     /// Reads the statements of `block` and the `comments` of its file, whose
-    /// text is `text`; `is_broken` if some of it is not Lua.
+    /// text is `text`, its comments `written` so; `is_broken` if some of it is
+    /// not Lua.
     pub fn read(
         block: Option<&LuaBlock>,
         comments: &[LuaComment],
         text: &'s str,
+        written: Written,
         is_broken: bool,
     ) -> Self {
         let mut scope = Self {
@@ -110,7 +127,7 @@ impl<'s> Scope<'s> {
             ..Self::default()
         };
         for comment in comments {
-            scope.note(comment);
+            scope.note(comment, written);
         }
         if let Some(block) = block {
             scope.block(block);
@@ -121,13 +138,15 @@ impl<'s> Scope<'s> {
         }
         let code = block.and_then(|b| b.get_stats().next());
         let code = code.map_or(usize::MAX, |stat| start_of(&stat));
-        let first = scope
-            .comments
-            .iter()
-            .find(|c| c.said.is_some() || !c.types.is_empty());
-        scope.introduction = first
-            .filter(|c| !c.is_used && c.start < code)
-            .and_then(|c| c.said.clone());
+        let of_module = scope.comments.iter().find(|c| c.is_of_module());
+        let first = || {
+            let mut comments = scope.comments.iter();
+            comments
+                .find(|c| c.has_text())
+                .filter(|c| !c.is_used && c.start < code)
+        };
+        let introduction = of_module.or_else(first);
+        scope.introduction = introduction.and_then(|c| c.said.clone());
         scope
     }
 
@@ -139,7 +158,7 @@ impl<'s> Scope<'s> {
         self.types[ty].said.declares.name()
     }
 
-    fn note(&mut self, comment: &LuaComment) {
+    fn note(&mut self, comment: &LuaComment, written: Written) {
         let range = comment.get_range();
         let start = usize::from(range.start());
         let whole = self.text.get(start..range.end().into()).unwrap_or_default();
@@ -148,9 +167,17 @@ impl<'s> Scope<'s> {
             end: start + whole.trim_end().len(),
             ..Noted::default()
         };
-        let found = read(comment, self.text);
+        let found = match written {
+            Written::LuaCats => read(comment, self.text),
+            Written::Ldoc => ldoc::read(comment, self.text),
+        };
         self.meta = self.meta.take().or(found.meta);
-        for said in found.said {
+        let is_first = !self.comments.iter().any(Noted::has_text);
+        for mut said in found.said {
+            if is_first && said.place == Place::Next {
+                // It may be of the module.
+                said.place = Place::Beside;
+            }
             if said.declares == Declares::Following {
                 noted.said = Some(said);
             } else {
@@ -168,21 +195,21 @@ impl<'s> Scope<'s> {
         let is_above = |c: &Noted| {
             let line = self.text[..c.start].rfind('\n').map_or(0, |i| i + 1);
             let gap = &self.text[c.end..start];
-            is_blank(&self.text[line..c.start]) && is_blank(gap) && gap.matches('\n').count() <= 1
+            let is_near = gap.matches('\n').count() <= 1 || c.place() == Some(Place::Next);
+            is_blank(&self.text[line..c.start]) && is_blank(gap) && is_near
         };
         let is_beside = |c: &Noted| {
             let gap = &self.text[end..c.start];
             !gap.contains('\n') && is_blank(&gap.replace([',', ';'], " "))
         };
-        let has_text = |c: &Noted| c.said.is_some() || !c.types.is_empty();
         let above = above.checked_sub(1).filter(|i| {
             let comment = &self.comments[*i];
-            has_text(comment) && is_above(comment)
+            comment.has_text() && !comment.is_of_module() && is_above(comment)
         });
         let beside = || {
             let i = self.comments.partition_point(|c| c.start < end);
             let found = self.comments.get(i)?;
-            (has_text(found) && is_beside(found)).then_some(i)
+            (found.has_text() && !found.is_of_module() && is_beside(found)).then_some(i)
         };
         let found = above.or_else(beside)?;
         self.comments[found].is_used = true;

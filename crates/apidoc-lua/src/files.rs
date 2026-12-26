@@ -14,6 +14,51 @@ pub(crate) struct LuaFile {
     pub shown: String,
     /// The module it is by its path: `["shapes", "round"]`.
     pub module: Vec<String>,
+    /// How its comments are written, if a setting says so.
+    pub written: Option<Written>,
+}
+
+/// What the annotations in comments are.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Written {
+    /// Those of the language servers (`---@param`).
+    #[default]
+    LuaCats,
+    /// LDoc's tags (`-- @tparam`).
+    Ldoc,
+}
+
+impl Written {
+    /// What the setting `annotations` in `table` says, if it is there.
+    fn setting(table: &Value) -> Result<Option<Self>, String> {
+        let Some(value) = table.get("annotations") else {
+            return Ok(None);
+        };
+        match value.as_str() {
+            Some("luacats") => Ok(Some(Self::LuaCats)),
+            Some("ldoc") => Ok(Some(Self::Ldoc)),
+            Some(other) => Err(format!(
+                "`annotations` must be `luacats` or `ldoc`, not `{other}`"
+            )),
+            None => Err("`annotations` must be a string".to_owned()),
+        }
+    }
+}
+
+/// The settings that say what to read.
+#[derive(Debug, Clone)]
+pub(crate) struct Paths {
+    /// The entries of `paths`.
+    entries: Vec<Entry>,
+    /// How comments are written where no entry says.
+    written: Option<Written>,
+}
+
+/// An entry of the `paths` setting.
+#[derive(Debug, Clone)]
+struct Entry {
+    path: String,
+    written: Option<Written>,
 }
 
 /// What [`find`] found.
@@ -26,35 +71,45 @@ pub(crate) struct Files {
 }
 
 /// The paths of the `paths` setting: each a string, or a table with a
-/// `path` (and the syntax keys, which the framework reads).
-pub(crate) fn paths(options: &Value) -> Result<Vec<String>, String> {
+/// `path`, `annotations` (and the syntax keys, which the framework reads).
+pub(crate) fn paths(options: &Value) -> Result<Paths, String> {
     const MESSAGE: &str =
-        "`paths` must be a list of paths or `{ path, doc_format, doc_style }` tables";
+        "`paths` must be a list of paths or `{ path, annotations, doc_format, doc_style }` tables";
     let Some(entries) = options.get("paths") else {
         return Err("the `paths` option is missing".into());
     };
-    entries
+    let entries = entries
         .as_array()
         .ok_or(MESSAGE)?
         .iter()
-        .map(|entry| match entry {
-            Value::String(path) => Ok(path.clone()),
-            Value::Object(table) => table
-                .get("path")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .ok_or_else(|| format!("{MESSAGE}: an entry has no `path`")),
-            _ => Err(MESSAGE.to_owned()),
+        .map(|entry| {
+            let path = match entry {
+                Value::String(path) => path,
+                Value::Object(table) => table
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("{MESSAGE}: an entry has no `path`"))?,
+                _ => return Err(MESSAGE.to_owned()),
+            };
+            Ok(Entry {
+                path: path.to_owned(),
+                written: Written::setting(entry)?,
+            })
         })
-        .collect()
+        .collect::<Result<_, String>>()?;
+    Ok(Paths {
+        entries,
+        written: Written::setting(options)?,
+    })
 }
 
 /// The Lua files at `paths` (relative to `root`), in order: every `.lua`
 /// file below a directory, named by its path in it. An entry inside another
 /// adds nothing (it is there for its settings).
-pub(crate) fn find(paths: &[String], root: &Path) -> Files {
+pub(crate) fn find(read: &Paths, root: &Path) -> Files {
     let mut found = Files::default();
-    for path in top_level(paths, root) {
+    let paths: Vec<String> = read.entries.iter().map(|e| e.path.clone()).collect();
+    for path in top_level(&paths, root) {
         let full = root.join(&path);
         let shown = path.trim_end_matches(['/', '\\']).to_owned();
         found.looked_in.push(shown.clone());
@@ -66,13 +121,33 @@ pub(crate) fn find(paths: &[String], root: &Path) -> Files {
                 path: full,
                 shown,
                 module,
+                written: None,
             });
         } else {
             let message = format!("no such file or directory: {path}");
             found.diagnostics.push(crate::problem(message));
         }
     }
+    for file in &mut found.files {
+        file.written = written(&file.shown, &read.entries).or(read.written);
+    }
     found
+}
+
+/// How the comments of the file at `path` are written: as the entry that
+/// names the most of it says, of those that do.
+fn written(path: &str, entries: &[Entry]) -> Option<Written> {
+    let path = normalise(path);
+    let holds = |entry: &&Entry| {
+        let of = normalise(&entry.path);
+        let below = path.strip_prefix(of.as_str());
+        of.is_empty() || below.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    let telling = entries.iter().rev().filter(|entry| entry.written.is_some());
+    let nearest = telling
+        .filter(holds)
+        .max_by_key(|entry| normalise(&entry.path).len());
+    nearest.and_then(|entry| entry.written)
 }
 
 /// Adds the files in `dir`, which is `within` its entry, and below it.
@@ -103,6 +178,7 @@ fn walk(dir: &Path, shown: &str, within: &[String], found: &mut Files) {
                 path: entry,
                 shown,
                 module,
+                written: None,
             });
         }
     }

@@ -358,10 +358,15 @@ impl<'a> Builder<'a> {
                 fill(&mut signature, typed);
             }
         }
+        let or_returns = said.or_returns.iter().map(|returns| Signature {
+            returns: joined(returns),
+            ..signature.clone()
+        });
+        let overloads: Vec<Signature> = or_returns.chain(said.overloads.clone()).collect();
         item.signature = Some(signature);
-        for overload in &said.overloads {
+        for overload in overloads {
             let mut other = Item::new(item.kind.clone(), item.path.clone());
-            other.signature = Some(overload.clone());
+            other.signature = Some(overload);
             drop_self(&mut other);
             other.location.clone_from(&item.location);
             other.visibility = item.visibility;

@@ -95,10 +95,16 @@ pub(crate) fn call(signature: &Signature) -> String {
 }
 
 fn param(param: &Param) -> String {
-    match &param.ty {
-        Some(ty) => format!("{}: {ty}", param.name),
-        None => param.name.clone(),
+    let mut out = param.name.clone();
+    if let Some(ty) = &param.ty {
+        out.push_str(": ");
+        out.push_str(ty);
     }
+    if let Some(default) = &param.default {
+        out.push_str(" = ");
+        out.push_str(default);
+    }
+    out
 }
 
 /// `name` with a dot for the colon of a method: `Square:scale` is `scale` in

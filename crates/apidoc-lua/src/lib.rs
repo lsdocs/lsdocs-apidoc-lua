@@ -84,7 +84,11 @@ impl Language for Lua {
 
     fn settings(&self) -> &[(&str, lsdocs_plugin_sdk::config::Kind)] {
         use lsdocs_plugin_sdk::config::Kind;
-        &[("paths", Kind::Array), ("version", Kind::String)]
+        &[
+            ("paths", Kind::Array),
+            ("version", Kind::String),
+            ("annotations", Kind::String),
+        ]
     }
 
     fn doc_style(&self) -> DocStyle {
@@ -98,7 +102,7 @@ impl Language for Lua {
     }
 
     fn cache_key(&self) -> String {
-        "4".to_owned()
+        "5".to_owned()
     }
 
     fn signature(&self, item: &Item) -> String {
