@@ -10,12 +10,16 @@ use std::collections::{HashMap, HashSet};
 
 use lsdocs_apidoc::{Item, ItemKind, Visibility};
 
-use crate::items::{REEXPORT, only_a_name, take_docs};
+use crate::items::{REEXPORT, merge, only_a_name, take_docs};
 
 type Path = Vec<String>;
 
 /// How many names may lead from one to another.
 const STEPS: usize = 64;
+
+/// How long the path of what goes elsewhere may be: private tables may hold
+/// one another.
+const DEPTH: usize = 16;
 
 /// What is at a path.
 struct Entry {
@@ -84,13 +88,9 @@ impl Moves {
             let path = moves.exports[i].path.clone();
             let of = moves.exports[i].target.take();
             let is_it = moves.entries.get(&path).is_some_and(|e| e.of.is_none());
-            let mut seen = HashSet::from([path]);
-            let mut chase = |of| moves.chase(&of, returned, &mut seen).ok().flatten();
-            let target = match of {
-                // The type that has this very name.
-                Some(of) if is_it && of == moves.exports[i].path => Some(of),
-                of => of.and_then(&mut chase),
-            };
+            // It may lead to the type that has this very name.
+            let mut seen: HashSet<Path> = (!is_it).then_some(path).into_iter().collect();
+            let target = of.and_then(|of| moves.chase(&of, returned, &mut seen).ok().flatten());
             moves.exports[i].target = target;
         }
         moves.decide();
@@ -220,6 +220,9 @@ impl Moves {
             if entry.kind.is_module() && (is_taken || self.is_held(export)) {
                 continue;
             }
+            if by.len() > DEPTH && !is_type(&entry.kind) {
+                continue;
+            }
             let is_apart = is_taken || !target.starts_with(&self.modules[entry.module]);
             let to = if is_type(&entry.kind) && is_apart {
                 target.clone()
@@ -287,7 +290,11 @@ impl Moves {
                 self.is_shown(of) || self.entries.get(*of).is_some_and(|e| e.of.is_none())
             };
             let target = export.target.as_ref().filter(is_known);
-            let target = target.map(|of| (self.path_of(of), self.step(of).is_some()));
+            let target = target.map(|of| Target {
+                path: self.path_of(of),
+                is_moved: self.step(of).is_some(),
+                is_shown: self.is_shown(of),
+            });
             arriving.targets.insert(&export.path, target);
         }
         for (from, (_, by)) in &self.moved {
@@ -356,14 +363,23 @@ impl Moves {
         };
         let is_table = !item.kind.is_module() && !is_type(&item.kind);
         for mut member in std::mem::take(&mut item.members) {
+            let is_empty = member.members.is_empty();
             self.settle(&mut member, arriving);
+            if is_table && !is_empty && member.members.is_empty() && member.docs.is_none() {
+                continue; // It was there for these.
+            }
             let is_name = member.reexport_of.is_some();
             let target = arriving.targets.get(&member.path).filter(|_| is_name);
             let Some(target) = target.cloned() else {
                 item.members.push(member);
                 continue;
             };
-            let Some((target, is_moved)) = target else {
+            let Some(Target {
+                path: target,
+                is_moved,
+                is_shown,
+            }) = target
+            else {
                 // Only the name is known. In a table that is not worth one.
                 if !is_table || member.docs.is_some() || !member.members.is_empty() {
                     only_a_name(&mut member, data.clone());
@@ -385,11 +401,18 @@ impl Moves {
                     new.kind = data.clone();
                     new.construct = None;
                 }
-                // What the module adds to it.
+                let from = new.path.clone();
+                rebase(&mut new, &from, &self.path_of(&from));
+                // What the module adds to it, or writes anew.
                 for mut own in std::mem::take(&mut member.members) {
                     rebase(&mut own, &member.path, &new.path);
-                    if new.members.iter().all(|m| m.path != own.path) {
-                        new.members.push(own);
+                    match new.members.iter_mut().find(|m| m.path == own.path) {
+                        Some(known) if own.reexport_of.is_some() => *known = own,
+                        Some(known) => {
+                            std::mem::swap(known, &mut own);
+                            merge(known, own);
+                        }
+                        None => new.members.push(own),
                     }
                 }
                 if !is_type {
@@ -399,8 +422,6 @@ impl Moves {
                     new.extra.append(&mut member.extra);
                     new.sections.append(&mut member.sections);
                 }
-                let from = new.path.clone();
-                rebase(&mut new, &from, &self.path_of(&from));
                 if !is_type {
                     item.members.push(new);
                     continue;
@@ -418,26 +439,44 @@ impl Moves {
                 item.members.push(member);
                 continue;
             }
+            let path = self.path_of(&member.path);
             if is_moved {
-                let path = self.path_of(&member.path);
                 lead_to(&mut member, &path, &target);
             }
+            if is_table && !is_shown {
+                member.visibility = Visibility::Private;
+            }
+            let is_it = path == target;
             member.reexport_of = Some(target);
-            item.members.push(member);
+            if is_it && !item.kind.is_module() {
+                // What is said there is of the module or type itself.
+                arriving.types.push(member);
+            } else {
+                item.members.push(member);
+            }
         }
     }
+}
+
+/// What a name leads to.
+#[derive(Clone)]
+struct Target {
+    path: Path,
+    /// Whether it is documented elsewhere than where it is defined.
+    is_moved: bool,
+    is_shown: bool,
 }
 
 /// What is put where names are, by these.
 #[derive(Default)]
 struct Arriving<'m> {
     items: HashMap<&'m Path, Item>,
-    /// What each name leads to, and whether that is documented elsewhere
-    /// than where it is defined.
-    targets: HashMap<&'m Path, Option<(Path, bool)>>,
+    /// What each name leads to.
+    targets: HashMap<&'m Path, Option<Target>>,
     /// The names of whole modules, with the field each was once found.
     whole: HashMap<&'m Path, Option<Item>>,
-    /// The types out of the names in classes and tables.
+    /// The types out of the names in classes and tables, and the names there
+    /// that are those of modules and types themselves.
     types: Vec<Item>,
 }
 

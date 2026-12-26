@@ -219,7 +219,11 @@ impl<'a> Builder<'a> {
         let scope = self.scope;
         let slot = &scope.slots[id];
         let of = &scope.slots[scope.follow(id)];
-        if let Some(ty) = slot.ty.or(of.ty) {
+        let is_typed = |said: &Annotations| said.is_callable() || said.ty.is_some();
+        // In a class, a field has the type written over it.
+        let is_field =
+            within != In::Module && slot.ty.is_none() && slot.said.as_ref().is_some_and(is_typed);
+        if let Some(ty) = slot.ty.or(of.ty).filter(|_| !is_field) {
             let name = scope.types[ty].said.declares.name()?;
             // Not in itself, as in `T.__index = T`.
             let is_own =
@@ -229,12 +233,12 @@ impl<'a> Builder<'a> {
         }
         if let Value::Module(name) = &of.value
             && within != In::Enum
+            && !is_field
         {
             return Some(self.elsewhere(slot, path, module_path(name)));
         }
         // With parameters or a type of its own it is documented here.
         let own = slot.said.as_ref().or(of.said.as_ref());
-        let is_typed = |said: &Annotations| said.is_callable() || said.ty.is_some();
         if let Value::Member(module, names) = &of.value
             && within != In::Enum
             && !own.is_some_and(is_typed)
@@ -274,7 +278,8 @@ impl<'a> Builder<'a> {
         if is_value {
             item.construct = Some("field".to_owned());
         }
-        if !is_function && is_table {
+        // Those of a class are its own.
+        if !is_function && is_table && of.ty.is_none() {
             let members = self.members(scope.follow(id), &item.path, In::Table);
             item.members = in_order(members);
         }

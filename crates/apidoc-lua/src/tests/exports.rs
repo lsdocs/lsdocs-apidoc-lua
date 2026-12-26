@@ -588,3 +588,153 @@ fn a_name_in_a_module_comes_before_those_in_classes_and_tables() {
     }
     assert_eq!(find(&items, "geo.t.other").kind, ItemKind::Function);
 }
+
+/// Tables of modules, by the names these have: `ui.button` of `geo.ui.button`.
+#[test]
+fn no_name_leads_to_itself() {
+    let button = (
+        "src/geo/ui/button.lua",
+        "local M = {}\nfunction M.press() end\nreturn M\n",
+    );
+    let sub = (
+        "src/sub.lua",
+        "--- The sub.\n---@class K.Sub\nlocal Sub = {}\nfunction Sub.run() end\nreturn Sub\n",
+    );
+    let opts = (
+        "src/_opts.lua",
+        "local M = {}\n--- The opts.\n---@class K.Opts\nM.Opts = {}\n---@class _opts.L\nM.L = {}\nreturn M\n",
+    );
+    let (items, _) = extract(&[
+        (
+            "src/geo.lua",
+            "local M = {}\nM.ui = {\n  --- Buttons.\n  button = require(\"geo.ui.button\") }\nreturn M\n",
+        ),
+        button,
+        (
+            "src/k.lua",
+            "---@class K\nlocal K = {}\nK.Sub = require(\"sub\")\nK.Opts = require(\"_opts\").Opts\n\
+             K.L = require(\"_opts\").L\nreturn K\n",
+        ),
+        sub,
+        opts,
+    ]);
+    for item in items.iter().flat_map(Item::walk) {
+        assert_ne!(item.reexport_of.as_ref(), Some(&item.path));
+    }
+    assert_eq!(find(&items, "geo.ui.button").kind, ItemKind::Module);
+    assert_eq!(
+        find(&items, "geo.ui.button").docs.as_deref(),
+        Some("Buttons.")
+    );
+    for (name, docs) in [
+        ("K.Sub", Some("The sub.")),
+        ("K.Opts", Some("The opts.")),
+        ("K.L", None),
+    ] {
+        let all = items.iter().flat_map(Item::walk);
+        let all: Vec<_> = all.filter(|i| i.qualified(".") == name).collect();
+        assert_eq!(all.len(), 1, "{name}");
+        assert_eq!(
+            (&all[0].kind, all[0].docs.as_deref()),
+            (&ItemKind::Class, docs)
+        );
+    }
+}
+
+#[test]
+fn what_is_written_anew_is_there_once() {
+    let (items, _) = extract(&[
+        (
+            "src/geo.lua",
+            "local M = {}\nM.t = require(\"geo._impl\").t\n--- Anew.\nfunction M.t.f(x) end\n\
+             function M.t.g() end\nM.t.h = require(\"geo.round\").area\nreturn M\n",
+        ),
+        ROUND,
+        (
+            "src/geo/_impl.lua",
+            "local M = {}\nM.t = {}\nM.t.f = require(\"geo._c\").f\n--- G.\nfunction M.t.g(y) end\n--- Five.\nM.t.h = 5\nreturn M\n",
+        ),
+        (
+            "src/geo/_c.lua",
+            "local M = {}\n--- Old.\nfunction M.f() end\nreturn M\n",
+        ),
+    ]);
+    let t = find(&items, "geo.t");
+    let inner: Vec<_> = t
+        .members
+        .iter()
+        .map(|m| (signature(m), m.docs.as_deref()))
+        .collect();
+    assert_eq!(
+        inner,
+        [
+            ("geo.t.f(x)".to_owned(), Some("Anew.")),
+            ("geo.t.g(y)".to_owned(), Some("G.")),
+            ("geo.t.h = geo.round.area".to_owned(), None)
+        ]
+    );
+}
+
+#[test]
+fn a_type_over_a_name_in_a_class_is_its_own() {
+    let (items, _) = extract(&[
+        (
+            "src/geo.lua",
+            "---@class Base\nlocal Base = {}\nfunction Base.go() end\n---@class Dog\nlocal Dog = {}\n\
+             ---@type Base[]\nDog.all = Base\n---@type table<string, any>\nDog.impl = require(\"geo.round\")\n\
+             Dog.super = Base\nreturn Dog\n",
+        ),
+        ROUND,
+    ]);
+    for (name, ty) in [("Dog.all", "Base[]"), ("Dog.impl", "table<string, any>")] {
+        let item = find(&items, name);
+        assert_eq!(
+            (&item.kind, item.ty.as_deref()),
+            (&ItemKind::Field, Some(ty))
+        );
+        assert!(item.members.is_empty(), "{item:?}");
+    }
+    assert_eq!(leads_to(&items, "Dog.super").as_deref(), Some("Base"));
+}
+
+/// Of what is hidden or not known, tables show nothing.
+#[test]
+fn tables_of_nothing_to_show() {
+    let (items, _) = extract(&[
+        (
+            "src/geo.lua",
+            "local M = {}\nM.deps = { a = { b = require(\"ext\").b }, hid = require(\"_i\").hid }\nreturn M\n",
+        ),
+        (
+            "src/_i.lua",
+            "local M = {}\n---@private\nfunction M.hid() end\nreturn M\n",
+        ),
+    ]);
+    assert_eq!(shown(&items), ["geo", "geo.deps"]);
+}
+
+/// Private tables that hold one another.
+#[test]
+fn tables_in_tables_end() {
+    let mut files = vec![(
+        "src/geo.lua".to_owned(),
+        "return { t = require(\"_n0\").t }\n".to_owned(),
+    )];
+    for n in 0..400 {
+        let next = n + 1;
+        files.push((
+            format!("src/_n{n}.lua"),
+            format!("return {{ t = {{ v = function() end, next = require(\"_n{next}\").t }} }}\n"),
+        ));
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let (items, _) = extract(&files);
+    let deepest = names(&items)
+        .iter()
+        .map(|n| n.matches(".next").count())
+        .max();
+    assert!((4..20).contains(&deepest.unwrap()), "{deepest:?}");
+}
