@@ -5,7 +5,10 @@ use emmylua_parser::{LuaAstNode, LuaComment};
 use lsdocs_apidoc::marks::mark;
 use lsdocs_apidoc::{DocNode, Param, Visibility};
 
-use super::{Comment, DocText, Line, Place, dedent, opened_fence, param, range_of};
+use super::{
+    Annotations, Comment, Declares, DocText, FieldDoc, Line, ModuleTag, Name, Place, Section,
+    dedent, opened_fence, param, range_of,
+};
 
 /// The tags no other annotations have.
 const ONLY_LDOC: [&str; 6] = [
@@ -17,9 +20,12 @@ const ONLY_LDOC: [&str; 6] = [
     "section",
 ];
 
-/// The tags of comments that are not read yet: of no code, or of several
-/// items.
-const UNREAD: [&str; 6] = ["section", "type", "factory", "topic", "example", "file"];
+/// The tags of comments that are not read: of no code, or of functions in a
+/// function.
+const UNREAD: [&str; 4] = ["factory", "topic", "example", "file"];
+
+/// The tags of comments about their file.
+const MODULE: [&str; 4] = ["module", "script", "classmod", "submodule"];
 
 /// A tag, and what goes with it up to the next.
 struct Tag<'s> {
@@ -282,7 +288,7 @@ struct Value<'s> {
 /// What code the comment with `tags` is of.
 fn place(tags: &[Tag<'_>]) -> Place {
     let has = |names: &[&str]| tags.iter().any(|tag| names.contains(&tag.name));
-    if has(&["module", "script", "classmod", "submodule"]) {
+    if has(&MODULE) {
         Place::Module
     } else if has(&["function", "lfunction", "table", "annotation"]) {
         // It may be of none.
@@ -292,17 +298,245 @@ fn place(tags: &[Tag<'_>]) -> Place {
     }
 }
 
+/// The name `text` starts with.
+fn word(text: &str) -> &str {
+    let is_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | '-');
+    let end = text.find(|c| !is_name(c)).unwrap_or(text.len());
+    &text[..end]
+}
+
+/// `text`, on one line, with the names or titles of its references.
+fn title_of(lines: &[Line<'_>]) -> String {
+    let lines: Vec<&str> = lines.iter().map(|l| l.text.trim()).collect();
+    let text = lines.join(" ");
+    let mut out = String::new();
+    let mut rest = text.as_str();
+    while let Some((before, after)) = rest.split_once("@{") {
+        let Some((inner, after)) = after.split_once('}') else {
+            break;
+        };
+        out.push_str(before);
+        let shown = inner.rsplit('|').next().unwrap_or(inner);
+        out.push_str(shown.trim_start_matches('\\').trim());
+        rest = after;
+    }
+    out.push_str(rest);
+    let out = out.trim();
+    out.strip_suffix('.').unwrap_or(out).to_owned()
+}
+
+/// The first sentence of `lines`, or else what is before a blank one, and
+/// the rest.
+fn first_sentence<'s>(lines: &[Line<'s>]) -> (Vec<Line<'s>>, Vec<Line<'s>>) {
+    let lines = dedent(lines);
+    for (i, line) in lines.iter().enumerate() {
+        let is_end = |at: usize| {
+            let after = &line.text[at + 1..];
+            let is_last = after.trim().is_empty();
+            if is_last {
+                i + 1 < lines.len()
+            } else {
+                after.starts_with(char::is_whitespace)
+            }
+        };
+        let found = line.text.match_indices(['.', '?']).map(|(at, _)| at);
+        if let Some(at) = found.into_iter().find(|at| is_end(*at)) {
+            let mut first = lines[..i].to_vec();
+            first.push(Line {
+                text: &line.text[..=at],
+                at: line.at,
+            });
+            let mut rest = vec![line.cut(at + 1).trimmed()];
+            rest.extend(&lines[i + 1..]);
+            return (first, rest);
+        }
+    }
+    let blank = lines.iter().position(Line::is_blank);
+    let (first, rest) = lines.split_at(blank.unwrap_or(lines.len()));
+    (first.to_vec(), rest.to_vec())
+}
+
+/// What the tags `tags` say the comment is of: whether that is a function,
+/// and its name.
+fn named(tags: &[Tag<'_>]) -> (Option<bool>, Option<Name>) {
+    let mut kind = None;
+    let mut name = "";
+    for tag in tags {
+        match tag.name {
+            "function" | "lfunction" | "table" => {
+                kind = Some(tag.name != "table");
+                name = word(tag.own.text);
+            }
+            // As luadoc had it.
+            "class" if matches!(tag.own.text, "function" | "table") => {
+                kind = Some(tag.own.text == "function");
+            }
+            "name" if name.is_empty() => name = word(tag.own.text),
+            _ => {}
+        }
+    }
+    let parts: Vec<String> = name.split(['.', ':']).map(str::to_owned).collect();
+    let is_whole = parts.iter().all(|part| !part.is_empty());
+    let name = Name {
+        has_colon: name.rfind(':') > name.rfind('.'),
+        parts,
+    };
+    (kind, Some(name).filter(|_| is_whole))
+}
+
+/// What the comment with `tags` says of its file.
+fn module_tag(tags: &[Tag<'_>]) -> Option<ModuleTag> {
+    let tag = tags.iter().find(|tag| MODULE.contains(&tag.name))?;
+    let text = |tag: &Tag<'_>| Some(word(tag.own.text).to_owned()).filter(|n| !n.is_empty());
+    let alias = tags.iter().find(|tag| tag.name == "alias");
+    Some(ModuleTag {
+        name: text(tag),
+        is_part: tag.name == "submodule",
+        is_class: tag.name == "classmod",
+        alias: alias.and_then(text),
+    })
+}
+
+/// The field `tag` is about, `at` there.
+fn field(tag: &Tag<'_>) -> Option<FieldDoc> {
+    let (ty, own) = tag.typed();
+    let end = own.text.find(char::is_whitespace);
+    let end = end.unwrap_or(own.text.len());
+    let name = own.text[..end].to_owned();
+    let docs = text_of("", &tag.text(own.cut(end).trimmed()));
+    (!name.is_empty()).then(|| FieldDoc {
+        name,
+        optional: tag.is_optional() && tag.default().is_none(),
+        ty: ty.map(shown_type).unwrap_or_default(),
+        docs,
+        default: tag.default().map(str::to_owned),
+        at: tag.at,
+        ..FieldDoc::default()
+    })
+}
+
+/// What a comment beside a parameter or a field in the code says of it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Note {
+    /// The name of the parameter.
+    pub name: String,
+    pub at: usize,
+    pub ty: Option<String>,
+    pub docs: DocText,
+}
+
+impl Note {
+    /// The comment after the code that ends at `end` of `source`: on its
+    /// line, and those below in the same column.
+    pub fn after(source: &str, end: usize) -> Option<Self> {
+        let column = |at: usize| at - source[..at].rfind('\n').map_or(0, |i| i + 1);
+        let next = |at: usize| {
+            let rest = source.get(at..)?;
+            let line = rest.split('\n').next().unwrap_or(rest).trim_end();
+            let line = Line { text: line, at };
+            let is_plain =
+                |l: &Line<'_>| l.text.starts_with("--") && super::long_comment(l.text).is_none();
+            Some(line).filter(is_plain)
+        };
+        let rest = source.get(end..)?;
+        let skipped = |c: char| matches!(c, ' ' | '\t' | ',' | ';' | '\r');
+        let at = end + rest.len() - rest.trim_start_matches(skipped).len();
+        let mut lines = Vec::new();
+        let mut now = next(at);
+        while let Some(line) = now {
+            lines.push(line.cut(dashes(line.text)).trimmed());
+            now = source[line.at..].find('\n').and_then(|i| {
+                let start = line.at + i + 1;
+                let rest = &source[start..];
+                let at = start + rest.len() - rest.trim_start_matches([' ', '\t']).len();
+                next(at).filter(|_| column(at) == column(line.at))
+            });
+        }
+        let mut ty = None;
+        let first = lines.first_mut()?;
+        // Before a colon, if it is no text.
+        if let Some((before, _)) = first.text.split_once(':')
+            && !before.is_empty()
+            && end_of_type(before) == before.len()
+        {
+            ty = Some(shown_type(before));
+            *first = first.cut(before.len() + 1).trimmed();
+        }
+        lines.retain(|l| !l.is_blank());
+        Some(Self {
+            name: String::new(),
+            at,
+            ty,
+            docs: text_of("", &lines),
+        })
+    }
+
+    /// What it says of a field.
+    pub fn of_field(self) -> Annotations {
+        Annotations {
+            at: self.at,
+            ty: self.ty,
+            docs: self.docs,
+            ..Annotations::default()
+        }
+    }
+}
+
+/// Adds the `notes` on the parameters of a function to what is `said` of it.
+pub(crate) fn add_notes(said: &mut Annotations, notes: Vec<Note>) {
+    for (i, note) in notes.into_iter().enumerate() {
+        said.params.push(Param {
+            ty: note.ty,
+            ..param(&note.name, false, None)
+        });
+        said.params_at.push(note.at);
+        if note.docs.text.is_empty() {
+            continue;
+        }
+        if i == 0 {
+            said.docs.paragraph();
+        } else {
+            said.docs.add("\n");
+        }
+        said.docs.add(&format!("@param {} ", note.name));
+        said.docs.append(note.docs);
+    }
+}
+
 /// What `comment`, of `source`, says.
 pub(crate) fn read(comment: &LuaComment, source: &str) -> Comment {
-    let (head, tags) = tagged(lines(comment, source));
+    let (mut head, tags) = tagged(lines(comment, source));
     if tags.iter().any(|tag| UNREAD.contains(&tag.name)) {
         return Comment::default();
     }
-    let mut said = super::Annotations {
+    let section = tags.iter().find(|t| matches!(t.name, "section" | "type"));
+    let section = section.map(|tag| (tag.name == "type", word(tag.own.text)));
+    let mut title = String::new();
+    match section {
+        Some((_, "end")) => {
+            return Comment {
+                section: Some(Section::End),
+                ..Comment::default()
+            };
+        }
+        Some((false, _)) => {
+            let (first, rest) = first_sentence(&head);
+            title = title_of(&first);
+            head = rest;
+        }
+        _ => {}
+    }
+    let module = module_tag(&tags);
+    let (function, name) = named(&tags);
+    let mut said = Annotations {
         at: range_of(comment.syntax()).0,
         place: place(&tags),
-        ..super::Annotations::default()
+        is_function: function == Some(true),
+        name: name.filter(|_| section.is_none() && module.is_none()),
+        ..Annotations::default()
     };
+    // Those of a table are its fields.
+    let is_table = function == Some(false);
     let mut body = DocText::default();
     add_references(&mut body, &dedent(&head), "");
     let mut texts: Vec<DocText> = Vec::new();
@@ -315,6 +549,8 @@ pub(crate) fn read(comment: &LuaComment, source: &str) -> Comment {
             texts.push(text_of(start, &tag.text(own)));
         };
         match tag.name {
+            "field" | "tfield" => said.fields.extend(field(tag)),
+            "param" | "tparam" if is_table => said.fields.extend(field(tag)),
             "param" | "tparam" | "string" | "number" | "int" | "bool" | "func" | "tab"
             | "thread" => {
                 let (ty, own) = tag.typed();
@@ -379,12 +615,15 @@ pub(crate) fn read(comment: &LuaComment, source: &str) -> Comment {
                 body.paragraph();
                 add_references(&mut body, &tag.text(tag.own), "");
             }
-            "local" | "private" => said.visibility = Some(Visibility::Private),
+            "within" => {
+                said.within = Some(tag.own.text.trim().to_owned()).filter(|n| !n.is_empty());
+            }
+            "constructor" | "static" => said.is_static = true,
+            "local" | "private" | "lfunction" => said.visibility = Some(Visibility::Private),
             // Of what the comment is, or for LDoc alone.
-            "module" | "script" | "classmod" | "submodule" | "function" | "lfunction" | "table"
-            | "field" | "tfield" | "annotation" | "class" | "name" | "within" | "constructor"
-            | "static" | "classmethod" | "export" | "alias" | "pragma" | "set" | "charset"
-            | "include" | "comment" => {}
+            "module" | "script" | "classmod" | "submodule" | "function" | "table" | "section"
+            | "type" | "annotation" | "class" | "name" | "classmethod" | "export" | "alias"
+            | "pragma" | "set" | "charset" | "include" | "comment" => {}
             other => add(&format!("@{other} "), tag.own),
         }
     }
@@ -413,9 +652,28 @@ pub(crate) fn read(comment: &LuaComment, source: &str) -> Comment {
         body.append(text);
     }
     said.docs = body;
+    let section = match section {
+        // It ends the one before all the same.
+        Some((_, "")) => {
+            said = Annotations::default();
+            Some(Section::End)
+        }
+        Some((false, name)) => Some(Section::Group {
+            name: name.to_owned(),
+            title,
+            docs: std::mem::take(&mut said).docs,
+        }),
+        Some((true, name)) => {
+            said.declares = Declares::Class(name.to_owned());
+            Some(Section::Type)
+        }
+        None => None,
+    };
     Comment {
         said: Some(said).filter(|s| !s.is_empty()).into_iter().collect(),
-        meta: None,
+        section,
+        module,
+        ..Comment::default()
     }
 }
 

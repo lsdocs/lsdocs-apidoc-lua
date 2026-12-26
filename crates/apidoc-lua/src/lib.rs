@@ -102,7 +102,7 @@ impl Language for Lua {
     }
 
     fn cache_key(&self) -> String {
-        "5".to_owned()
+        "6".to_owned()
     }
 
     fn signature(&self, item: &Item) -> String {

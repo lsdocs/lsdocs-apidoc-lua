@@ -1,7 +1,7 @@
 //! The names a file gives to what, read from its statements without
 //! running them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use emmylua_parser::{
     BinaryOperator, LuaAstNode, LuaBlock, LuaCallExpr, LuaClosureExpr, LuaComment, LuaExpr,
@@ -9,8 +9,10 @@ use emmylua_parser::{
     LuaTableExpr, LuaTokenKind, LuaVarExpr, UnaryOperator,
 };
 
-use crate::annotations::{Annotations, Declares, Place, ldoc, read};
+use crate::annotations::ldoc::{self, Note};
+use crate::annotations::{Annotations, Declares, ModuleTag, Name, Place, Section, read};
 use crate::files::Written;
+use lsdocs_apidoc::marks::mark;
 
 /// How many names may stand for one another in a row.
 const DEPTH: usize = 32;
@@ -59,6 +61,10 @@ pub(crate) struct Slot {
     pub ty: Option<usize>,
     /// The names in it.
     pub fields: Vec<SlotId>,
+    /// Whether it is a local variable of the file.
+    is_local: bool,
+    /// What plain comments beside its parameters say, or the one beside it.
+    notes: Vec<Note>,
 }
 
 /// A type an annotation declares.
@@ -67,6 +73,8 @@ pub(crate) struct Type {
     pub said: Annotations,
     /// The variable it is of, if any.
     pub slot: Option<SlotId>,
+    /// What is said to be in it, but is not in its table.
+    pub more: Vec<SlotId>,
 }
 
 /// A comment of the file.
@@ -92,6 +100,12 @@ impl Noted {
     fn is_of_module(&self) -> bool {
         self.place() == Some(Place::Module)
     }
+
+    /// The name it says it is of, without those before.
+    fn name(&self) -> Option<&str> {
+        let name = self.said.as_ref()?.name.as_ref()?;
+        name.parts.last().map(String::as_str)
+    }
 }
 
 /// The names of a file.
@@ -109,21 +123,36 @@ pub(crate) struct Scope<'s> {
     pub introduction: Option<Annotations>,
     locals: HashMap<String, SlotId>,
     comments: Vec<Noted>,
+    written: Written,
+    /// What LDoc's tags say of the file.
+    pub module: Option<ModuleTag>,
+    /// Where each section starts, and what it is.
+    sections: Vec<(usize, Section)>,
+    /// The names that are in a type and not where the code has them.
+    pub moved: HashSet<SlotId>,
+}
+
+/// What starts at or before `at`, the last of `sections`, and its place.
+fn section_at(sections: &[(usize, Section)], at: usize) -> Option<&(usize, Section)> {
+    let i = sections.partition_point(|(start, _)| *start <= at);
+    i.checked_sub(1).map(|i| &sections[i])
 }
 
 impl<'s> Scope<'s> {
     /// Reads the statements of `block` and the `comments` of its file, whose
     /// text is `text`, its comments `written` so; `is_broken` if some of it is
-    /// not Lua.
+    /// not Lua. The file is the module `path`.
     pub fn read(
         block: Option<&LuaBlock>,
         comments: &[LuaComment],
         text: &'s str,
         written: Written,
         is_broken: bool,
+        path: &[String],
     ) -> Self {
         let mut scope = Self {
             text,
+            written,
             ..Self::default()
         };
         for comment in comments {
@@ -136,14 +165,18 @@ impl<'s> Scope<'s> {
                 scope.recover(block);
             }
         }
+        if written == Written::Ldoc {
+            scope.place_named(path, is_broken);
+        }
         let code = block.and_then(|b| b.get_stats().next());
         let code = code.map_or(usize::MAX, |stat| start_of(&stat));
-        let of_module = scope.comments.iter().find(|c| c.is_of_module());
+        let mut of_module = scope.comments.iter().filter(|c| c.is_of_module());
+        let of_module = of_module.next();
         let first = || {
             let mut comments = scope.comments.iter();
             comments
                 .find(|c| c.has_text())
-                .filter(|c| !c.is_used && c.start < code)
+                .filter(|c| !c.is_used && c.start < code && c.name().is_none())
         };
         let introduction = of_module.or_else(first);
         scope.introduction = introduction.and_then(|c| c.said.clone());
@@ -172,8 +205,18 @@ impl<'s> Scope<'s> {
             Written::Ldoc => ldoc::read(comment, self.text),
         };
         self.meta = self.meta.take().or(found.meta);
+        if let Some(section) = found.section {
+            self.sections.push((start, section));
+        }
+        let is_class = found.module.as_ref().is_some_and(|tag| tag.is_class);
+        self.module = self.module.take().or(found.module);
         let is_first = !self.comments.iter().any(Noted::has_text);
         for mut said in found.said {
+            if is_class {
+                // Its name is known later.
+                said.declares = Declares::Class(String::new());
+                said.place = Place::Beside;
+            }
             if is_first && said.place == Place::Next {
                 // It may be of the module.
                 said.place = Place::Beside;
@@ -182,15 +225,22 @@ impl<'s> Scope<'s> {
                 noted.said = Some(said);
             } else {
                 noted.types.push(self.types.len());
-                self.types.push(Type { said, slot: None });
+                self.types.push(Type {
+                    said,
+                    slot: None,
+                    more: Vec::new(),
+                });
             }
         }
         self.comments.push(noted);
     }
 
-    /// The comment right over the code from `start` to `end`, or else the
-    /// doc comment after it on its last line.
-    fn comment_of(&mut self, start: usize, end: usize) -> Option<&Noted> {
+    /// The comment right over the code from `start` to `end`, which gives
+    /// `name` a value, or else the doc comment after it on its last line.
+    fn comment_of(&mut self, name: &str, start: usize, end: usize) -> Option<&Noted> {
+        // One that says of what it is may be of other code.
+        let is_of_it =
+            |c: &Noted| c.has_text() && !c.is_of_module() && c.name().is_none_or(|n| n == name);
         let above = self.comments.partition_point(|c| c.end <= start);
         let is_above = |c: &Noted| {
             let line = self.text[..c.start].rfind('\n').map_or(0, |i| i + 1);
@@ -204,12 +254,12 @@ impl<'s> Scope<'s> {
         };
         let above = above.checked_sub(1).filter(|i| {
             let comment = &self.comments[*i];
-            comment.has_text() && !comment.is_of_module() && is_above(comment)
+            is_of_it(comment) && is_above(comment)
         });
         let beside = || {
             let i = self.comments.partition_point(|c| c.start < end);
             let found = self.comments.get(i)?;
-            (found.has_text() && !found.is_of_module() && is_beside(found)).then_some(i)
+            (is_of_it(found) && is_beside(found)).then_some(i)
         };
         let found = above.or_else(beside)?;
         self.comments[found].is_used = true;
@@ -241,6 +291,7 @@ impl<'s> Scope<'s> {
                 let mut values = values.into_iter();
                 for (i, name) in names.iter().enumerate() {
                     let id = self.slot(name.get_name_text(), name.get_name_text());
+                    self.slots[id].is_local = true;
                     self.locals.insert(name.get_name_text().to_owned(), id);
                     let given = values.next().unwrap_or_default();
                     self.give(id, given, start, (i == 0).then_some(end));
@@ -263,15 +314,18 @@ impl<'s> Scope<'s> {
             LuaStat::FuncStat(function) => {
                 let id = function.get_func_name().and_then(|name| self.named(&name));
                 if let (Some(id), Some(closure)) = (id, function.get_closure()) {
-                    self.give(id, of_closure(&closure), start, Some(end));
+                    let given = self.closure(&closure);
+                    self.give(id, given, start, Some(end));
                 }
             }
             LuaStat::LocalFuncStat(function) => {
                 let name = function.get_local_name().and_then(|n| n.get_name_token());
                 if let (Some(name), Some(closure)) = (name, function.get_closure()) {
                     let id = self.slot(name.get_name_text(), name.get_name_text());
+                    self.slots[id].is_local = true;
                     self.locals.insert(name.get_name_text().to_owned(), id);
-                    self.give(id, of_closure(&closure), start, Some(end));
+                    let given = self.closure(&closure);
+                    self.give(id, given, start, Some(end));
                 }
             }
             LuaStat::IfStat(choice) => {
@@ -281,6 +335,17 @@ impl<'s> Scope<'s> {
                 }
             }
             LuaStat::DoStat(block) => self.inner_block(block.get_block()),
+            LuaStat::CallExprStat(call) => {
+                // `module("shapes")`
+                let named = call.get_call_expr().filter(|call| {
+                    let name = call.get_prefix_expr();
+                    matches!(name, Some(LuaExpr::NameExpr(n)) if n.get_name_text().as_deref() == Some("module"))
+                });
+                let name = named.and_then(|call| required_by(&call));
+                if let Some(name) = name.filter(|_| self.written == Written::Ldoc) {
+                    self.module.get_or_insert_default().name.get_or_insert(name);
+                }
+            }
             _ => {}
         }
     }
@@ -443,7 +508,8 @@ impl<'s> Scope<'s> {
             Value::Table => true,
             _ => !is_returned,
         };
-        let comment = end.and_then(|end| self.comment_of(start, end));
+        let name = self.slots[id].name.clone();
+        let comment = end.and_then(|end| self.comment_of(&name, start, end));
         let (said, types) =
             comment.map_or((None, Vec::new()), |c| (c.said.clone(), c.types.clone()));
         let is_alias = |ty: usize| matches!(self.types[ty].said.declares, Declares::Alias(_));
@@ -469,7 +535,19 @@ impl<'s> Scope<'s> {
             slot.ty = ty.or(slot.ty);
         }
         slot.is_declared = true;
+        // Only what is documented shows them.
+        if let Some(said) = slot.said.as_mut().filter(|said| said.params.is_empty()) {
+            ldoc::add_notes(said, given.notes);
+        }
+        let may_note = slot
+            .said
+            .as_ref()
+            .is_some_and(|said| said.fields.is_empty());
         for field in given.fields {
+            let note = self.slots[field].notes.pop();
+            if let Some(note) = note.filter(|_| may_note && self.slots[field].said.is_none()) {
+                self.slots[field].said = Some(note.of_field());
+            }
             let table = self.follow(id);
             match self.field_named(table, &self.slots[field].name) {
                 None => self.slots[table].fields.push(field),
@@ -491,7 +569,7 @@ impl<'s> Scope<'s> {
             ..Slot::default()
         };
         match expr {
-            LuaExpr::ClosureExpr(closure) => of_closure(closure),
+            LuaExpr::ClosureExpr(closure) => self.closure(closure),
             LuaExpr::TableExpr(table) => Slot {
                 fields: self.table(table),
                 ..of(Value::Table)
@@ -589,6 +667,42 @@ impl<'s> Scope<'s> {
         }
     }
 
+    /// What the plain comment after the code that ends at `end` says, if the
+    /// comments are LDoc's.
+    fn note_after(&self, end: usize) -> Option<Note> {
+        let is_read = self.written == Written::Ldoc;
+        is_read.then(|| Note::after(self.text, end)).flatten()
+    }
+
+    /// The function `closure`, with what is noted of its parameters.
+    fn closure(&self, closure: &LuaClosureExpr) -> Slot {
+        let params = closure.get_params_list();
+        let params = params.iter().flat_map(|p| p.get_params());
+        let mut names = Vec::new();
+        let mut notes = Vec::new();
+        for param in params {
+            let name = if param.is_dots() {
+                "...".to_owned()
+            } else if let Some(name) = param.get_name_token() {
+                name.get_name_text().to_owned()
+            } else {
+                continue;
+            };
+            if let Some(note) = self.note_after(end_of(&param)) {
+                notes.push(Note {
+                    name: name.clone(),
+                    ..note
+                });
+            }
+            names.push(name);
+        }
+        Slot {
+            value: Value::Function(names),
+            notes,
+            ..Slot::default()
+        }
+    }
+
     /// The names in the table `table`.
     fn table(&mut self, table: &LuaTableExpr) -> Vec<SlotId> {
         let mut out = Vec::new();
@@ -607,6 +721,7 @@ impl<'s> Scope<'s> {
             let given = self.value(&value);
             let id = self.slot(&name, &name);
             self.give(id, given, start_of(&field), Some(end_of(&field)));
+            self.slots[id].notes = self.note_after(end_of(&field)).into_iter().collect();
             out.push(id);
         }
         out
@@ -652,21 +767,6 @@ fn start_of(node: &impl LuaAstNode) -> usize {
 
 fn end_of(node: &impl LuaAstNode) -> usize {
     node.get_range().end().into()
-}
-
-fn of_closure(closure: &LuaClosureExpr) -> Slot {
-    let params = closure.get_params_list();
-    let params = params.iter().flat_map(|p| p.get_params());
-    let names = params.filter_map(|p| {
-        if p.is_dots() {
-            return Some("...".to_owned());
-        }
-        p.get_name_token().map(|n| n.get_name_text().to_owned())
-    });
-    Slot {
-        value: Value::Function(names.collect()),
-        ..Slot::default()
-    }
 }
 
 /// The name of the module `call`, of `require`, is for.
@@ -722,4 +822,276 @@ fn key(key: &LuaIndexKey) -> Option<String> {
 fn named_by(name: String) -> Option<String> {
     let is_name = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
     Some(if is_name { name } else { format!("[{name:?}]") })
+}
+
+/// What LDoc's comments say of where names are.
+impl Scope<'_> {
+    /// Puts what the comments name where they say, in the module whose file
+    /// is `path`.
+    fn place_named(&mut self, path: &[String], is_broken: bool) {
+        let tag = self.module.clone().unwrap_or_default();
+        let module = tag.name.clone().unwrap_or_else(|| path.join("."));
+        self.find_returned(&tag, is_broken);
+        self.name_types(&module, tag.is_class);
+        self.add_named(&module, &tag);
+        self.fill_types();
+    }
+
+    /// Finds the table the module is in, if the file does not return it.
+    fn find_returned(&mut self, tag: &ModuleTag, is_broken: bool) {
+        let is_table = |slot: &Slot| matches!(slot.value, Value::Table) || !slot.fields.is_empty();
+        let is_known = |id| {
+            let slot = &self.slots[self.follow(id)];
+            is_table(slot) || slot.ty.is_some()
+        };
+        if self.returned.is_some_and(is_known) {
+            return;
+        }
+        let alias = tag.alias.as_deref().and_then(|a| self.local_or_global(a));
+        if alias.is_some() {
+            self.returned = alias;
+            return;
+        }
+        if self.returned.is_some() || is_broken {
+            return;
+        }
+        // Its globals, if something is said of them.
+        let globals = self.globals.iter().copied();
+        let fields = globals.filter(|id| self.is_documented(*id, 0)).collect();
+        let id = self.slot("", "");
+        self.slots[id].value = Value::Table;
+        self.slots[id].fields = fields;
+        self.returned = Some(id);
+    }
+
+    /// Whether something is said of `id`, or of what is in it.
+    fn is_documented(&self, id: SlotId, depth: usize) -> bool {
+        let slot = &self.slots[id];
+        slot.said.is_some()
+            || depth < DEPTH
+                && slot
+                    .fields
+                    .iter()
+                    .any(|f| self.is_documented(*f, depth + 1))
+    }
+
+    /// Gives the types the names they have outside the file, and their
+    /// tables.
+    fn name_types(&mut self, module: &str, is_class: bool) {
+        let mut names: Vec<(String, String)> = Vec::new();
+        for ty in 0..self.types.len() {
+            let Declares::Class(name) = self.types[ty].said.declares.clone() else {
+                continue;
+            };
+            if name.is_empty() && is_class {
+                self.types[ty].said.declares = Declares::Class(module.to_owned());
+                let table = self.returned.map(|id| self.follow(id));
+                self.types[ty].slot = table;
+                if let Some(table) = table {
+                    self.slots[table].ty = Some(ty);
+                }
+                continue;
+            }
+            if self.types[ty].slot.is_none() {
+                // The table of that name.
+                let found = (0..self.slots.len()).find(|id| {
+                    let slot = &self.slots[*id];
+                    let is_table = matches!(slot.value, Value::Table) || !slot.fields.is_empty();
+                    slot.name == name && is_table && slot.ty.is_none()
+                });
+                if let Some(id) = found {
+                    self.slots[id].ty = Some(ty);
+                    self.types[ty].slot = Some(id);
+                }
+            }
+            let prefix = format!("{module}.");
+            if !name.starts_with(&prefix) {
+                let whole = format!("{prefix}{name}");
+                self.types[ty].said.declares = Declares::Class(whole.clone());
+                names.push((mark(&name, &name), mark(whole, &name)));
+            }
+        }
+        let slots = self.slots.iter_mut().filter_map(|slot| slot.said.as_mut());
+        let comments = self.comments.iter_mut().filter_map(|c| c.said.as_mut());
+        let types = self.types.iter_mut().map(|ty| &mut ty.said);
+        for said in slots.chain(comments).chain(types) {
+            let params = said.params.iter_mut().filter_map(|p| p.ty.as_mut());
+            let returns = said.returns.iter_mut();
+            let others = said.or_returns.iter_mut().flatten();
+            let fields = said.fields.iter_mut().map(|f| &mut f.ty);
+            for text in params
+                .chain(returns)
+                .chain(others)
+                .chain(fields)
+                .chain(&mut said.ty)
+            {
+                for (name, whole) in &names {
+                    if text.contains(name.as_str()) {
+                        *text = text.replace(name, whole);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The type whose section `at` is in.
+    fn type_at(&self, at: usize) -> Option<usize> {
+        let (start, section) = section_at(&self.sections, at)?;
+        let comment = self.comments.iter().find(|c| c.start == *start)?;
+        comment
+            .types
+            .first()
+            .copied()
+            .filter(|_| *section == Section::Type)
+    }
+
+    /// Adds what the comments name and no code is.
+    fn add_named(&mut self, module: &str, tag: &ModuleTag) {
+        let Some(returned) = self.returned else {
+            return;
+        };
+        let table = self.follow(returned);
+        for i in 0..self.comments.len() {
+            let comment = &self.comments[i];
+            if comment.is_used {
+                continue;
+            }
+            let Some(said) = comment.said.clone() else {
+                continue;
+            };
+            let Some(Name { parts, has_colon }) = said.name.clone() else {
+                continue;
+            };
+            let at = comment.start;
+            let written = parts.join(".");
+            let of_module = [Some(module), tag.alias.as_deref(), Some("M"), Some("_M")];
+            let own = self.slots[table].name.clone();
+            let of_module = of_module.into_iter().flatten().chain([own.as_str()]);
+            let inner = of_module
+                .filter(|name| !name.is_empty())
+                .find_map(|name| written.strip_prefix(name)?.strip_prefix('.'));
+            let inner = inner.unwrap_or(&written);
+            let mut names: Vec<&str> = inner.split('.').collect();
+            let Some(name) = names.pop() else {
+                continue;
+            };
+            let ty = if names.is_empty() {
+                self.type_at(at).filter(|_| said.within.is_none())
+            } else {
+                let holder = names.join(".");
+                let whole = format!("{module}.{holder}");
+                self.types.iter().position(|ty| {
+                    let own = ty.said.declares.name();
+                    own == Some(&whole) || own == Some(&holder)
+                })
+            };
+            let is_method = has_colon && !names.is_empty()
+                || names.is_empty() && ty.is_some() && !said.is_static;
+            let id = match ty {
+                Some(ty) => {
+                    let of_type = self.types[ty].slot.map(|id| self.follow(id));
+                    match of_type {
+                        Some(table) => self.field(table, name, &written),
+                        None => {
+                            let id = self.slot(name, &written);
+                            self.types[ty].more.push(id);
+                            id
+                        }
+                    }
+                }
+                None => {
+                    let mut table = table;
+                    for holder in names {
+                        table = self.field(table, holder, holder);
+                    }
+                    self.field(table, name, &written)
+                }
+            };
+            let slot = &mut self.slots[id];
+            if slot.said.is_some() {
+                continue;
+            }
+            if matches!(slot.value, Value::None | Value::Unknown) {
+                slot.value = if said.is_function {
+                    let names = said.params.iter();
+                    let names = names.map(|p| p.name.trim_end_matches('?').to_owned());
+                    Value::Function(names.collect())
+                } else {
+                    Value::Table
+                };
+                slot.is_method = is_method;
+            }
+            slot.at = at;
+            slot.is_declared = true;
+            slot.said = Some(said);
+        }
+    }
+
+    /// Finds what is in the section of a type, and not in its table.
+    fn fill_types(&mut self) {
+        if !self
+            .types
+            .iter()
+            .any(|ty| ty.said.declares.name().is_some())
+        {
+            return;
+        }
+        let mut holders: HashMap<SlotId, SlotId> = HashMap::new();
+        for (id, slot) in self.slots.iter().enumerate() {
+            holders.extend(slot.fields.iter().map(|field| (*field, id)));
+        }
+        let tables = self.types.iter().filter_map(|ty| ty.slot);
+        let mut own: HashSet<SlotId> = tables.map(|id| self.follow(id)).collect();
+        own.extend(self.types.iter().flat_map(|ty| &ty.more));
+        let mut found: Vec<(SlotId, usize)> = Vec::new();
+        for (id, slot) in self.slots.iter().enumerate() {
+            let is_free = slot.said.as_ref().is_some_and(|said| said.within.is_none());
+            if is_free
+                && !slot.is_local
+                && !slot.name.is_empty()
+                && slot.ty.is_none()
+                && let Some(ty) = self.type_at(slot.at)
+            {
+                found.push((id, ty));
+            }
+        }
+        let all: HashSet<SlotId> = found.iter().map(|(id, _)| *id).collect();
+        for (id, ty) in found {
+            let mut around = Some(id);
+            let mut is_inside = own.contains(&id);
+            for _ in 0..DEPTH {
+                around = around.and_then(|id| holders.get(&id).copied());
+                is_inside |= around.is_some_and(|id| own.contains(&id) || all.contains(&id));
+            }
+            if !is_inside {
+                self.moved.insert(id);
+                self.types[ty].more.push(id);
+            }
+        }
+    }
+
+    /// The groups of what is `said`, at `at`.
+    pub fn groups(&self, said: Option<&Annotations>, at: usize) -> Vec<String> {
+        let within = said.and_then(|said| said.within.as_ref());
+        let named = |(_, section): &(usize, Section)| match (section, within) {
+            (Section::Group { name, title, .. }, Some(within)) => {
+                (within == name || within == title).then(|| name.clone())
+            }
+            (Section::Group { name, .. }, None) => Some(name.clone()),
+            _ => None,
+        };
+        let found = match within {
+            Some(within) => {
+                let own = self.sections.iter().find_map(named);
+                own.or_else(|| Some(within.clone()))
+            }
+            None => section_at(&self.sections, at).and_then(named),
+        };
+        found.into_iter().collect()
+    }
+
+    /// The sections that say something of their groups, and where they are.
+    pub fn sections(&self) -> &[(usize, Section)] {
+        &self.sections
+    }
 }

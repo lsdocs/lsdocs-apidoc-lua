@@ -63,6 +63,8 @@ pub(crate) struct FieldDoc {
     pub signature: Option<Signature>,
     pub visibility: Option<Visibility>,
     pub docs: DocText,
+    /// The value it has if nothing else is given.
+    pub default: Option<String>,
     /// Where it is in the source.
     pub at: usize,
 }
@@ -101,6 +103,49 @@ pub(crate) struct Annotations {
     pub version: Option<String>,
     pub extra: BTreeMap<String, String>,
     pub place: Place,
+    /// Whether they say it is a function.
+    pub is_function: bool,
+    /// What they are of, whatever code is near.
+    pub name: Option<Name>,
+    /// Whether a function in a type is no method.
+    pub is_static: bool,
+    /// The group it is in, whatever section it is in.
+    pub within: Option<String>,
+}
+
+/// The name a comment gives what it is of: `Square:scale`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Name {
+    pub parts: Vec<String>,
+    /// Whether a colon is before the last part.
+    pub has_colon: bool,
+}
+
+/// What a comment about no code in particular starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Section {
+    /// A group of items.
+    Group {
+        name: String,
+        title: String,
+        docs: DocText,
+    },
+    /// The members of the type the comment declares.
+    Type,
+    /// Nothing: it only ends the one before.
+    End,
+}
+
+/// What a comment says of its file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ModuleTag {
+    pub name: Option<String>,
+    /// Whether the module of that name has a file of its own too.
+    pub is_part: bool,
+    /// Whether it is a class.
+    pub is_class: bool,
+    /// The table it is in, if the file does not say so.
+    pub alias: Option<String>,
 }
 
 /// What code a comment is of.
@@ -128,7 +173,10 @@ impl Annotations {
 
     /// Whether they are of something that can be called.
     pub fn is_callable(&self) -> bool {
-        !self.params.is_empty() || !self.returns.is_empty() || !self.overloads.is_empty()
+        self.is_function
+            || !self.params.is_empty()
+            || !self.returns.is_empty()
+            || !self.overloads.is_empty()
     }
 }
 
@@ -139,6 +187,8 @@ pub(crate) struct Comment {
     pub said: Vec<Annotations>,
     /// Whether it is a `---@meta` file's, and the module that names.
     pub meta: Option<Option<String>>,
+    pub section: Option<Section>,
+    pub module: Option<ModuleTag>,
 }
 
 /// A line of a doc comment, or the rest of one.
@@ -1096,7 +1146,11 @@ pub(crate) fn read(comment: &LuaComment, source: &str) -> Comment {
     }
     done.push(now.done());
     done.retain(|said| !said.is_empty());
-    Comment { said: done, meta }
+    Comment {
+        said: done,
+        meta,
+        ..Comment::default()
+    }
 }
 
 impl<'s> Reading<'s> {
@@ -1336,6 +1390,7 @@ fn field_of(
         ty: with_choices(ty.map(|t| text_of(t.syntax())), &tag.choices).unwrap_or_default(),
         visibility: token.and_then(|t| t.get_visibility()).map(visibility),
         docs,
+        default: None,
         at: tag.at,
     })
 }
