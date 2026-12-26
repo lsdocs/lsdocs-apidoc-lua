@@ -73,6 +73,19 @@ pub(crate) fn extract(
         out.groups.append(&mut module.groups);
     }
     out.items = nested(put_together(read));
+    // A class is known by its name until it is placed.
+    let classes = out.items.iter().flat_map(Item::walk);
+    let classes = classes.filter(|item| item.kind.is_type() || item.kind.is_module());
+    let paths: HashMap<String, &Vec<String>> = classes
+        .map(|item| (item.path.join("."), &item.path))
+        .collect();
+    for group in &mut out.groups {
+        if let [name] = &group.scope[..]
+            && let Some(path) = paths.get(name)
+        {
+            group.scope = (*path).clone();
+        }
+    }
     Ok(out)
 }
 
@@ -119,12 +132,13 @@ fn nested(mut modules: Vec<Item>) -> Vec<Item> {
 struct Source<'a> {
     text: &'a str,
     shown: &'a str,
+    /// Where its lines end.
+    ends: Vec<usize>,
 }
 
 impl Source<'_> {
     fn line(&self, at: usize) -> u32 {
-        let before = self.text.as_bytes().iter().take(at);
-        let lines = before.filter(|b| **b == b'\n').count();
+        let lines = self.ends.partition_point(|end| *end < at);
         u32::try_from(lines + 1).unwrap_or(u32::MAX)
     }
 
@@ -155,6 +169,7 @@ struct Module {
     groups: Vec<GroupDocs>,
     /// Whether it is a part of a module with a file of its own.
     is_part: bool,
+    is_ldoc: bool,
 }
 
 /// The module `file` is, its text being `text`.
@@ -172,6 +187,7 @@ fn module(
     let source = Source {
         text: &text,
         shown: &file.shown,
+        ends: text.match_indices('\n').map(|(at, _)| at).collect(),
     };
     let tree = LuaParser::parse(&text, ParserConfig::with_level(level));
     let root = tree.get_red_root();
@@ -214,6 +230,11 @@ fn module(
             .map(|(at, message)| source.problem(*at, message)),
     );
     let returned = scope.returned_type().map(str::to_owned);
+    // Those of a class are what is in it.
+    let holder = match (tag.is_class, &returned) {
+        (true, Some(class)) => vec![class.clone()],
+        _ => item.path.clone(),
+    };
     let groups = scope.sections().iter().filter_map(|(at, section)| {
         let Section::Group { name, title, docs } = section else {
             return None;
@@ -225,7 +246,7 @@ fn module(
             docs: Some(docs.text.clone()).filter(|t| !t.is_empty()),
             docs_map: docs.map.clone(),
             docs_nodes: docs.nodes.clone(),
-            scope: item.path.clone(),
+            scope: holder.clone(),
             location: Some(source.location(*at)),
             ..GroupDocs::default()
         })
@@ -234,6 +255,7 @@ fn module(
     Module {
         groups,
         is_part: tag.is_part,
+        is_ldoc: scope.is_ldoc(),
         item,
         members,
         types,
@@ -276,6 +298,12 @@ fn put_together(mut read: Vec<Module>) -> Vec<Item> {
         .flat_map(|m| &m.types)
         .map(|(_, item)| item.path[0].clone())
         .collect();
+    // In LDoc's comments, names are those of what they are in.
+    for module in read.iter_mut().filter(|module| module.is_ldoc) {
+        for (_, item) in module.members.iter_mut().chain(&mut module.types) {
+            links::qualify(item, &|name| types.contains(name));
+        }
+    }
     // Classes that are modules, and more of a type declared before.
     let mut more: Vec<Item> = Vec::new();
     let mut seen: HashSet<Vec<String>> = HashSet::new();
@@ -505,10 +533,17 @@ fn report(
             continue;
         }
         let mut at = usize::from(error.range.start());
+        let start = error.range.start();
+        // Nor what it takes for its own; a comment that is not closed is.
+        let is_inside =
+            |c: &LuaComment| c.get_range().contains(start) && c.get_range().start() < start;
+        if written == Written::Ldoc && comments.iter().any(is_inside) {
+            continue;
+        }
         let in_comment = written == Written::LuaCats
             && comments.iter().any(|c| {
                 let range = c.get_range();
-                range.start() <= error.range.start() && error.range.start() <= range.end()
+                range.start() <= start && start <= range.end()
             });
         if in_comment {
             // Something is missing at the end of a line, not at the start

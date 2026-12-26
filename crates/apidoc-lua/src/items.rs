@@ -271,7 +271,7 @@ impl<'a> Builder<'a> {
             return Some((at, item));
         }
         // Its own comment, or that of what it stands for.
-        let origin = if slot.said.is_some() { slot } else { of };
+        let origin = scope.origin(id);
         let said = origin.said.as_ref();
         let params = match &of.value {
             Value::Function(params) => Some(params.as_slice()),
@@ -295,7 +295,16 @@ impl<'a> Builder<'a> {
         // Those of a class are its own.
         if !is_function && is_table && of.ty.is_none() {
             let mut members = self.members(scope.follow(id), &item.path, In::Table);
-            if let Some(said) = said {
+            // All it had is in a type.
+            let is_left = |field: &SlotId| !scope.moved.contains(field);
+            if !of.is_declared
+                && said.is_none()
+                && !of.fields.is_empty()
+                && !of.fields.iter().any(is_left)
+            {
+                return None;
+            }
+            if let Some(said) = said.filter(|_| scope.is_ldoc()) {
                 let kind = ItemKind::Variable;
                 members = self.with_fields(&item.path, &said.fields, members, &kind);
                 // Those the code says nothing of are not among its own.
@@ -320,7 +329,7 @@ impl<'a> Builder<'a> {
         };
         item.location = Some((self.location)(place.at));
         item.visibility = by_name(&slot.name);
-        item.groups = scope.groups(said, slot.at);
+        item.groups = scope.groups(said, origin.at);
         if let Some(said) = said {
             self.describe(&mut item, said);
         }

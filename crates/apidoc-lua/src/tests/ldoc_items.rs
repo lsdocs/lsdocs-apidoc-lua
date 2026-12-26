@@ -314,3 +314,138 @@ fn a_file_that_returns_nothing() {
     let source = "--- M.\n-- @module m\n-- @alias T\n\nT = {}\n--- F.\nfunction T.f() end";
     assert_eq!(names(&read(source).items), ["m", "m.f"]);
 }
+
+/// What a local function documents is of the place it is written at, not of
+/// where it is exported.
+#[test]
+fn locals_given_at_the_end() {
+    let source = "--- M.\n-- @module m\n\n--- Text.\n-- @section text\n\n--- Pads.\nlocal function pad(s) end\n\n\
+        --- Numbers.\n-- @section num\n\n--- Rounds.\nlocal function round(n) end\n\n\
+        --- S.\n-- @type S\n\n--- Pushes.\nlocal function push() end\n\n--- @section end\n";
+    for end in [
+        "return {pad = pad, round = round, push = push}",
+        "local M = {}\nM.pad = pad\nM.round = round\nM.push = push\nreturn M",
+    ] {
+        let found = read(&format!("{source}{end}"));
+        assert_eq!(find(&found.items, "m.pad").groups, ["text"], "{end}");
+        assert_eq!(find(&found.items, "m.round").groups, ["num"], "{end}");
+        assert_eq!(find(&found.items, "m.S.push").name(), "push", "{end}");
+    }
+}
+
+#[test]
+fn named_over_a_local_of_that_name() {
+    let source = "--- M.\n-- @module m\nlocal M = {}\n\n--- Adds.\n-- @function add\nlocal function add(a, -- int: one\n  b) end\n\n\
+        --- Constants.\n-- @table constants\nlocal constants = {\n  A = 1, -- first\n  B = 2\n}\n\n\
+        --- Settings.\n-- @table settings\nM._cfg = {\n  a = 1, -- the a\n}\n\n\
+        --- Given.\n-- @function given\nlocal function given() end\nM.given = given\nreturn M";
+    let mut all = shown(&read(source).items);
+    all.retain(|item| !item.contains("_cfg"));
+    assert_eq!(
+        all,
+        [
+            "function m.add(a: int, b) | Adds.//@param a one",
+            "variable m.constants | Constants.",
+            "variable m.constants.A = 1 | first",
+            "variable m.settings | Settings.",
+            "variable m.settings.a = 1 | the a",
+            "function m.given() | Given."
+        ]
+    );
+}
+
+/// The parser takes some of LDoc's tags for its own.
+#[test]
+fn a_tag_on_the_first_line() {
+    for item in [
+        "--- Adds.\n-- @function add",
+        "--- Adds.\nfunction add(x) end",
+    ] {
+        let found = read(&format!("--- @module b\n\n{item}\n"));
+        assert_eq!(names(&found.items), ["b", "b.add"]);
+    }
+}
+
+#[test]
+fn named_functions_of_a_class_module() {
+    let source = "--- E.\n-- @classmod E\nlocal E = {}\n\n--- A.\n-- @function run\n\n--- B.\n-- @function E:go\n\n\
+        --- C.\n-- @function E.of\n\n--- D.\n-- @function new\n-- @constructor\nreturn E";
+    assert_eq!(
+        shown(&read(source).items),
+        [
+            "class class E | E.",
+            "method E:run() | A.",
+            "method E:go() | B.",
+            "function E.of() | C.",
+            "function E.new() | D."
+        ]
+    );
+    let source = "--- M.\n-- @module m\n\n--- A.\n-- @function M:go\n";
+    assert_eq!(shown(&read(source).items), ["method m:go() | A."]);
+}
+
+#[test]
+fn types_of_other_files() {
+    let (found, problems) = extract_ldoc(&[
+        (
+            "src/a.lua",
+            "--- S.\n-- @module s\nlocal M = {}\n--- T.\n-- @type T\nlocal T = {}\nreturn M",
+        ),
+        (
+            "src/b.lua",
+            "--- More.\n-- @submodule s\nlocal M = {}\n--- F.\n-- @tparam T t\nfunction M.f(t) end\nreturn M",
+        ),
+        (
+            "src/list.lua",
+            "--- L.\n-- @classmod pl.List\nlocal List = {}\n\n--- About. See @{append}.\n-- @section edit\n\n\
+             --- Appends.\n-- @tparam List o\nfunction List:append(o) end\nreturn List",
+        ),
+    ]);
+    assert_eq!(problems, [""; 0]);
+    let target = |path: &str| {
+        let item = find(&found.items, path);
+        item.signature.as_ref().unwrap().links[0].target.clone()
+    };
+    assert_eq!(target("s.f"), ["s", "T"]);
+    assert_eq!(target("pl.List.append"), ["pl.List"]);
+    assert_eq!(found.groups[0].scope, ["pl.List"]);
+}
+
+#[test]
+fn a_type_is_not_of_a_table_inside_another() {
+    let source = "local M = {}\nM.internal = {Stack = {x = 1}}\nlocal cfg = {Stack = {y = 1}}\n\n\
+        --- S.\n-- @type Stack\n\n--- Pushes.\nfunction M.push() end\nreturn M";
+    let found = read(source);
+    let all = names(&found.items);
+    assert_eq!(all, ["m", "m.internal", "m.Stack", "m.Stack.push"]);
+}
+
+/// Nothing is left where what is in a type was.
+#[test]
+fn a_table_whose_names_are_in_a_type() {
+    let source =
+        "--- M.\n-- @module m\n\n--- O.\n-- @type Obj\n\n--- Trims.\nfunction string.trim(s) end";
+    assert_eq!(names(&read(source).items), ["m", "m.Obj", "m.Obj.trim"]);
+}
+
+/// `---@field` over a table is of a class, and there is none.
+#[test]
+fn annotations_of_a_table_are_as_before() {
+    let source =
+        "local M = {}\n---Opts.\n---@field size integer how big\nM.opts = {size = 1}\nreturn M";
+    let found = extract_with(&[("src/m.lua", source)], &json!({"paths": ["src"]})).unwrap();
+    assert_eq!(names(&found.items), ["m", "m.opts"]);
+}
+
+#[test]
+fn many_types() {
+    let mut source = "local M = {}\n".to_owned();
+    for i in 0..3000 {
+        source += &format!(
+            "--- T.\n-- @type T{i}\n\n--- F.\n-- @tparam T{i} a\nfunction M.f{i}(a) end\n"
+        );
+    }
+    source += "return M";
+    let found = read(&source);
+    assert_eq!(found.items[0].members.len(), 3000);
+}

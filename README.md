@@ -185,6 +185,12 @@ if a blank line follows it, and so is one with `@module`. The text is Markdown.
     by -- number: how much
   ) end
   ```
+
+  Any one word before a colon is a type, as in LDoc.
+- `@function` over a local function of that name, and `@table` over a table, have
+  the parameters and the fields of that.
+- A local function that the file exports at its end is in the section it is
+  written in.
 - A file that returns nothing is a module of its documented globals. The name in
   `module("shapes")` is the module's.
 - Comments with `@factory`, `@topic`, `@example` or `@file` are not read.
