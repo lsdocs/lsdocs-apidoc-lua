@@ -244,14 +244,15 @@ fn put_together(mut read: Vec<Module>) -> Vec<Item> {
             left.push((at, item));
         }
         module.members.extend(left);
-        for (_, item) in &mut module.members {
-            // By their names.
-            if let Some([name]) = item.reexport_of.as_deref()
-                && types.contains(name)
-            {
-                item.reexport_of = Some(path_of(name, &classes, &modules));
-            }
-        }
+    }
+    // By their names.
+    let by_name = |name: &String| {
+        let is_type = types.contains(name);
+        is_type.then(|| path_of(name, &classes, &modules))
+    };
+    let members = read.iter_mut().flat_map(|m| &mut m.members);
+    for item in members.map(|(_, item)| item).chain(&mut more) {
+        find_names(item, &by_name);
     }
     let mut out: Vec<Item> = Vec::new();
     for module in read {
@@ -295,6 +296,18 @@ fn put_together(mut read: Vec<Module>) -> Vec<Item> {
         targets.link(item, &[]);
     }
     out
+}
+
+/// Gives the names in `item`, itself included, of types the paths of these.
+fn find_names(item: &mut Item, by_name: &dyn Fn(&String) -> Option<Vec<String>>) {
+    if let Some([name]) = item.reexport_of.as_deref()
+        && let Some(path) = by_name(name)
+    {
+        item.reexport_of = Some(path);
+    }
+    for member in &mut item.members {
+        find_names(member, by_name);
+    }
 }
 
 /// `item` with those of `left` whose paths are in its own.
@@ -360,6 +373,8 @@ fn find_type<'i>(item: &'i mut Item, path: &[String]) -> Option<&'i mut Item> {
 /// module, or one of its types.
 fn settle(modules: &mut [Item]) {
     let is_field = |m: &Item| m.kind == ItemKind::Variable || m.reexport_of.is_some();
+    // Names of types of other modules, by which these go themselves.
+    let mut names: Vec<Item> = Vec::new();
     for i in 0..modules.len() {
         let mut members: Vec<Item> = Vec::new();
         let mut fields: Vec<Item> = Vec::new();
@@ -398,8 +413,17 @@ fn settle(modules: &mut [Item]) {
                 merge(known, field);
             }
         }
-        members.retain(|m| m.reexport_of.as_ref() != Some(&m.path));
+        let (own, members) = members
+            .into_iter()
+            .partition(|m| m.reexport_of.as_ref() == Some(&m.path));
+        names.extend::<Vec<Item>>(own);
         modules[i].members = members;
+    }
+    for mut name in names {
+        let ty = modules.iter_mut().find_map(|m| find_type(m, &name.path));
+        if let Some(ty) = ty.filter(|ty| ty.docs.is_none() && name.docs.is_some()) {
+            take_docs(ty, &mut name);
+        }
     }
 }
 

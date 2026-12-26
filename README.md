@@ -55,10 +55,12 @@ return M
   by their own names.
 - **What a module takes from another one** (`area = require("shapes.impl").area`,
   or a whole module) is a link to it. If that is private by its name, or its
-  file is, it is documented by the name it is taken as: a function of `shapes/_impl.lua` is
-  `shapes.area`. Of several such names, that of the module with the shortest
-  path is taken, and the others are links. If the other module is not
-  documented, only the name is known.
+  file is, it is documented by the name it is taken as: a function of
+  `shapes/_impl.lua` is `shapes.area`. Of several such names, that of the module
+  with the shortest path is taken, and the others are links. If the other module
+  is not documented, only the name is known. The same goes for what a class or
+  a table in a module takes, but for private modules: these get a name only in a
+  module, or in the class that is one.
 - **Classes, aliases and enums** go by the name in their annotation: `Square`,
   `vim.Opt`. They are in the module of the file that declares them, returned
   or not, or, if that is private, in the one that takes them. If the module
@@ -218,8 +220,8 @@ field's key (`[Mode]`) stay text.
 - A module that returns a function, or what a call makes, has only its own
   text: the first doc comment of the file, or else that over the `return`.
 - A module that returns another one (`return require("shapes.impl")`) does not
-  have its members. Nor is it seen what a table in a module, or a class, takes
-  from another module.
+  have its members.
+- An alias of a private file is documented only if its module is taken whole.
 - What is assigned in a loop or in a function is not seen.
 - Of a file with a mistake in its code, what the parser cannot make out is
   left out, with a warning. For a missing `end`, that is at the end of the
