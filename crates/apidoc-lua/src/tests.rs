@@ -3,6 +3,7 @@
 mod annotations;
 mod classes;
 mod exports;
+mod ldoc;
 mod links;
 mod members;
 mod modules;

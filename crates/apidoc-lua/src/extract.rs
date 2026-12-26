@@ -8,8 +8,9 @@ use lsdocs_apidoc::{Item, ItemKind, Location, Visibility};
 use lsdocs_apidoc_plugin::{Extracted, Run};
 use lsdocs_plugin_sdk::protocol::Diagnostic;
 
+use crate::annotations::ldoc;
 use crate::exports::Moves;
-use crate::files::{self, LuaFile};
+use crate::files::{self, Entry, LuaFile, Written};
 use crate::items::{Builder, Placed, in_order, merge, take_docs};
 use crate::links::{self, Targets};
 use crate::problem;
@@ -19,7 +20,7 @@ use crate::scope::Scope;
 /// version `level` of Lua. Reports progress per file through `run`, and is
 /// `Err` once it is cancelled.
 pub(crate) fn extract(
-    paths: &[String],
+    paths: &[Entry],
     level: LuaLanguageLevel,
     root: &Path,
     run: &Run,
@@ -60,6 +61,9 @@ pub(crate) fn extract(
                 .diagnostics
                 .push(problem(format!("cannot read {}: {e}", file.shown))),
         }
+    }
+    if let Some(hint) = read.iter().find_map(|module| module.hint.as_ref()) {
+        out.diagnostics.push(problem(hint.clone()));
     }
     out.items = nested(put_together(read));
     Ok(out)
@@ -138,6 +142,8 @@ struct Module {
     types: Vec<Placed>,
     /// The type it returns, if that is all it returns.
     returned: Option<String>,
+    /// What to say if its comments are LDoc's, but not read so.
+    hint: Option<String>,
 }
 
 /// The module `file` is, its text being `text`.
@@ -159,9 +165,9 @@ fn module(
     let tree = LuaParser::parse(&text, ParserConfig::with_level(level));
     let root = tree.get_red_root();
     let comments: Vec<LuaComment> = root.descendants().filter_map(LuaComment::cast).collect();
-    let is_broken = report(&source, &tree, &comments, problems);
+    let is_broken = report(&source, &tree, &comments, file.written, problems);
     let block = tree.get_chunk_node().get_block();
-    let scope = Scope::read(block.as_ref(), &comments, &text, is_broken);
+    let scope = Scope::read(block.as_ref(), &comments, &text, file.written, is_broken);
     let named = scope.meta.clone().flatten().filter(|name| name != "_");
     let path = named.as_ref().map_or_else(
         || file.module.clone(),
@@ -191,7 +197,20 @@ fn module(
         members,
         types,
         returned,
+        hint: hint(&source, &comments).filter(|_| file.written == Written::LuaCats),
     }
+}
+
+/// Where a tag of `comments` is that only LDoc has, and what to set.
+fn hint(source: &Source<'_>, comments: &[LuaComment]) -> Option<String> {
+    let mut found = comments.iter().map(|c| ldoc::only_here(c, source.text));
+    let (at, name) = found.find_map(|found| found)?;
+    Some(format!(
+        "{}:{}: `@{name}` is a tag of LDoc, whose comments are read with the setting \
+         `annotations = \"ldoc\"`",
+        source.shown,
+        source.line(at)
+    ))
 }
 
 /// The modules of `read`, with their members: one for all the files of a
@@ -434,6 +453,7 @@ fn report(
     source: &Source<'_>,
     tree: &emmylua_parser::LuaSyntaxTree,
     comments: &[LuaComment],
+    written: Written,
     problems: &mut Vec<Diagnostic>,
 ) -> bool {
     let mut lines = Vec::new();
@@ -454,11 +474,15 @@ fn report(
             }
         }
         let line = source.line(at);
-        if in_comment && !lines.contains(&line) {
+        if in_comment && (written == Written::Ldoc || lines.contains(&line)) {
+            // LDoc's tags are none of the parser's.
+            continue;
+        }
+        if in_comment {
             lines.push(line);
             let message = format!("this annotation is not understood: {}", error.message);
             problems.push(source.problem(at, &message));
-        } else if !in_comment && !is_code_reported {
+        } else if !is_code_reported {
             is_code_reported = true;
             problems.push(source.problem(at, &error.message));
         }

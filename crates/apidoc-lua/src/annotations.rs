@@ -2,6 +2,8 @@
 //! text, written as the shared `jsdoc` style reads it, with a map to the
 //! source.
 
+pub(crate) mod ldoc;
+
 use std::collections::BTreeMap;
 
 use emmylua_parser::{
@@ -79,6 +81,8 @@ pub(crate) struct Annotations {
     pub params_at: Vec<usize>,
     /// The types of the values returned.
     pub returns: Vec<String>,
+    /// Those it may return instead.
+    pub or_returns: Vec<Vec<String>>,
     pub generics: Vec<String>,
     pub overloads: Vec<Signature>,
     /// The type of a variable, or what an alias stands for.
@@ -279,17 +283,49 @@ impl DocText {
     fn add_line(&mut self, mut line: Line<'_>) {
         while let Some((start, end, node)) = name_link(line.text) {
             self.copy(&line.text[..start], line.at);
-            let original = &line.text[start..end];
-            let token = placeholder(self.nodes.len());
-            self.map(token.len(), line.at + start, original.len());
-            self.add(&token);
-            self.nodes.push(RecordedNode {
-                node,
-                original: original.to_owned(),
-            });
+            self.reference(node, &line.text[start..end], line.at + start);
             line = line.cut(end);
         }
         self.copy(line.text, line.at);
+    }
+
+    /// Adds `node`, written as `original` at `at` in the source.
+    fn reference(&mut self, node: DocNode, original: &str, at: usize) {
+        let token = placeholder(self.nodes.len());
+        self.map(token.len(), at, original.len());
+        self.add(&token);
+        self.nodes.push(RecordedNode {
+            node,
+            original: original.to_owned(),
+        });
+    }
+
+    /// Adds `other`.
+    fn append(&mut self, other: Self) {
+        let from = self.text.len();
+        let first = self.nodes.len();
+        let mut text = other.text;
+        let mut map = other.map;
+        // The last first: a number may get longer.
+        for i in (0..other.nodes.len()).rev() {
+            let (old, new) = (placeholder(i), placeholder(first + i));
+            let Some(at) = text.find(&old) else { continue };
+            text.replace_range(at..at + old.len(), &new);
+            let more = u32::try_from(new.len() - old.len()).unwrap_or_default();
+            let end = u32::try_from(at + old.len()).unwrap_or(u32::MAX);
+            for bound in map.iter_mut().flat_map(|span| &mut span.text) {
+                if *bound >= end {
+                    *bound += more;
+                }
+            }
+        }
+        let from = u32::try_from(from).unwrap_or(u32::MAX);
+        self.map.extend(map.into_iter().map(|mut span| {
+            span.text = span.text.map(|at| at.saturating_add(from));
+            span
+        }));
+        self.text.push_str(&text);
+        self.nodes.extend(other.nodes);
     }
 
     /// Adds `text`, which is at `at` in the source.

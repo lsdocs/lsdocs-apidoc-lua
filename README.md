@@ -7,7 +7,7 @@ are plugins.
 `crates/apidoc-lua` (`lsdocs-apidoc-lua`, builtin `apidoc-lua`): documents Lua
 modules from their source, in the `lua` domain. It reads Lua 5.1 to 5.5 and
 LuaJIT with the emmylua parser, and the annotations of the Lua language
-servers (LuaCATS: `---@param`, `---@class`, ...). It runs no code and needs no
+servers (LuaCATS: `---@param`, `---@class`, ...), or [LDoc](#ldoc)'s. It runs no code and needs no
 Lua installed.
 
 ## Settings
@@ -16,6 +16,7 @@ Lua installed.
 [plugins.settings]
 paths = ["src", "types/api.lua"]  # required: directories and files
 version = "5.4"                   # or "5.1", "5.2", "5.3", "5.5", "jit"
+annotations = "luacats"           # or "ldoc"
 ```
 
 The settings all apidoc plugins share (`pages`, `groups`, `private`, ...) work
@@ -105,6 +106,63 @@ after it on the same line. Their text is Markdown.
 - The first word after a `@return` type is the name of the value, unless it
   starts a sentence (`The`, `a`, `whether`, ...). `#` before the text says there
   is no name.
+
+## LDoc
+
+LDoc has tags with the names of LuaCATS annotations that mean something else
+(`@type`, `@alias`, `@param`), so a setting says which ones the comments have,
+for all paths or for one:
+
+```toml
+annotations = "ldoc"
+```
+
+```toml
+paths = ["src", { path = "src/old", annotations = "ldoc" }]
+```
+
+A file whose comments have a tag only LDoc has (`@tparam`, `@treturn`,
+`@section`, ...) is reported if they are not read so.
+
+```lua
+--- Scales a shape. See @{area|its area}.
+-- @tparam Square s the shape
+-- @number[opt=2] by how much
+-- @treturn[1] Square the new one
+-- @treturn[2] nil
+-- @treturn[2] string what is wrong
+-- @usage local big = shapes.scale(s, 3)
+function M.scale(s, by) end
+```
+
+is `shapes.scale(s: Square, by: number = 2): Square`, and another signature that
+returns `(nil, string)`.
+
+A comment is `---` and all the lines after it, or `--[[-- ... ]]`. Its text is
+Markdown.
+
+| Tag | Shown as |
+| --- | --- |
+| `@param`, `@tparam ty`, `@string`, `@number`, `@int`, `@bool`, `@func`, `@tab`, `@thread` | the signature, and their text |
+| `[opt]`, `[optchain]`, `[opt=2]`, `[type=ty]` after a tag | an optional parameter, its default, its type |
+| `@param opts.name` | a parameter in the text, not in the signature |
+| `@return`, `@treturn ty` | the signature, and their text |
+| `@return[1]`, `@return[2]`, `@error` | a signature for each number; `@error` returns `nil` and a string |
+| `@usage` | an example |
+| `@raise`, `@see` | as such |
+| `@release`, `@fixme`, `@warning` | under these names |
+| `@local`, `@private` | the item is private |
+| `@{name}`, `@{name\|text}` | a link to the documentation of `name` |
+| `@export`, `@alias`, `@pragma`, `@set`, `@static`, `@constructor`, `@classmethod`, `@charset`, `@include`, `@comment` | nothing |
+| any other, such as `@author` or `@group` | as the `jsdoc` style reads it |
+
+- `?string` is shown as `string?`, and `?string|number` as `string|number`. Other
+  types are shown as they are written.
+- Not read yet: `@section`, `@type`, `@factory`, `@topic`, `@example` and `@file`,
+  nor the comments they are in; and `@function`, `@table`, `@field`, `@within`, and
+  the names in `@module`, `@classmod` and `@submodule`.
+- `config.ld` is not read, so there are no tags of a project's own, nor the
+  colon style (`string: name`). A name in backticks is no link.
 
 ## The `lua` domain
 
@@ -226,4 +284,5 @@ field's key (`[Mode]`) stay text.
 - Of a file with a mistake in its code, what the parser cannot make out is
   left out, with a warning. For a missing `end`, that is at the end of the
   file.
-- LDoc's own tags (`@tparam`, `@treturn`, ...) are not read as such.
+- Of LDoc's comments, those of functions are read, and only the text of others:
+  see [LDoc](#ldoc).

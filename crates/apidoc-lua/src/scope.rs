@@ -9,7 +9,8 @@ use emmylua_parser::{
     LuaTableExpr, LuaTokenKind, LuaVarExpr, UnaryOperator,
 };
 
-use crate::annotations::{Annotations, Declares, read};
+use crate::annotations::{Annotations, Declares, ldoc, read};
+use crate::files::Written;
 
 /// How many names may stand for one another in a row.
 const DEPTH: usize = 32;
@@ -98,11 +99,12 @@ pub(crate) struct Scope<'s> {
 
 impl<'s> Scope<'s> {
     /// Reads the statements of `block` and the `comments` of its file, whose
-    /// text is `text`; `is_broken` if some of it is not Lua.
+    /// text is `text`, its comments `written` so; `is_broken` if some of it is not Lua.
     pub fn read(
         block: Option<&LuaBlock>,
         comments: &[LuaComment],
         text: &'s str,
+        written: Written,
         is_broken: bool,
     ) -> Self {
         let mut scope = Self {
@@ -110,7 +112,7 @@ impl<'s> Scope<'s> {
             ..Self::default()
         };
         for comment in comments {
-            scope.note(comment);
+            scope.note(comment, written);
         }
         if let Some(block) = block {
             scope.block(block);
@@ -139,7 +141,7 @@ impl<'s> Scope<'s> {
         self.types[ty].said.declares.name()
     }
 
-    fn note(&mut self, comment: &LuaComment) {
+    fn note(&mut self, comment: &LuaComment, written: Written) {
         let range = comment.get_range();
         let start = usize::from(range.start());
         let whole = self.text.get(start..range.end().into()).unwrap_or_default();
@@ -148,7 +150,10 @@ impl<'s> Scope<'s> {
             end: start + whole.trim_end().len(),
             ..Noted::default()
         };
-        let found = read(comment, self.text);
+        let found = match written {
+            Written::LuaCats => read(comment, self.text),
+            Written::Ldoc => ldoc::read(comment, self.text),
+        };
         self.meta = self.meta.take().or(found.meta);
         for said in found.said {
             if said.declares == Declares::Following {
