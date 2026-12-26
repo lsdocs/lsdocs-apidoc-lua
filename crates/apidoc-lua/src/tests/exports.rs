@@ -738,3 +738,81 @@ fn tables_in_tables_end() {
         .max();
     assert!((4..20).contains(&deepest.unwrap()), "{deepest:?}");
 }
+
+/// What is left of a name once the names added to it lead nowhere.
+#[test]
+fn names_added_to_a_name_that_lead_nowhere() {
+    let (items, _) = extract(&[
+        (
+            "src/geo.lua",
+            "local M = {}\nM.t = {}\nM.t.q = require(\"_p\").q\nM.t.q.y = require(\"ext\").y\n\
+             M.t.area = require(\"geo.round\").area\nM.t.area.y = require(\"ext\").y\n\
+             M.u = {\n  ---@type table<string, any>\n  typed = { b = require(\"ext\").b },\n\
+             \x20 v = { a = require(\"_p\") } }\nreturn M\n",
+        ),
+        ROUND,
+        (
+            "src/_p.lua",
+            "local M = {}\n--- Q.\nfunction M.q() end\nreturn M\n",
+        ),
+    ]);
+    assert_eq!(find(&items, "geo.t.q").docs.as_deref(), Some("Q."));
+    assert_eq!(
+        leads_to(&items, "geo.t.area").as_deref(),
+        Some("geo.round.area")
+    );
+    let typed = find(&items, "geo.u.typed");
+    assert_eq!(typed.ty.as_deref(), Some("table<string, any>"));
+    assert!(!shown(&items).contains(&"geo.u.v".to_owned()));
+}
+
+/// Also where what holds them is documented elsewhere.
+#[test]
+fn no_name_in_what_moves_leads_to_itself() {
+    for holder in ["M.t = {}\n", "---@class T\nM.t = {}\n"] {
+        let a = format!(
+            "local M = {{}}\n{holder}M.t.K = require(\"_b\").K\nM.t.h = require(\"_b\").h\nreturn M\n"
+        );
+        let (items, _) = extract(&[
+            (
+                "src/geo.lua",
+                "local M = {}\nM.a = require(\"_a\").t\nM.a.h = require(\"_b\").h\nreturn M\n",
+            ),
+            ("src/_a.lua", &a),
+            (
+                "src/_b.lua",
+                "local M = {}\n---@class _b.K\nM.K = {}\n--- H.\nfunction M.h() end\nreturn M\n",
+            ),
+        ]);
+        let mut all = shown(&items);
+        let count = all.len();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), count, "{all:?}");
+        for item in items.iter().flat_map(Item::walk) {
+            assert_ne!(item.reexport_of.as_ref(), Some(&item.path), "{all:?}");
+        }
+        let docs: Vec<_> = items
+            .iter()
+            .flat_map(Item::walk)
+            .filter_map(|i| i.docs.as_deref())
+            .collect();
+        assert_eq!(docs, ["H."]);
+    }
+}
+
+#[test]
+fn a_text_over_the_name_of_a_type_goes_to_it() {
+    for own in ["", "--- Own.\n"] {
+        let sub = format!("{own}---@class K.Sub\nlocal Sub = {{}}\nreturn Sub\n");
+        let (items, _) = extract(&[
+            (
+                "src/k.lua",
+                "---@class K\nlocal K = {}\n--- About it.\nK.Sub = require(\"sub\")\nreturn K\n",
+            ),
+            ("src/sub.lua", &sub),
+        ]);
+        let expected = if own.is_empty() { "About it." } else { "Own." };
+        assert_eq!(find(&items, "K.Sub").docs.as_deref(), Some(expected));
+    }
+}

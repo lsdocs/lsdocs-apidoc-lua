@@ -365,8 +365,17 @@ impl Moves {
         for mut member in std::mem::take(&mut item.members) {
             let is_empty = member.members.is_empty();
             self.settle(&mut member, arriving);
-            if is_table && !is_empty && member.members.is_empty() && member.docs.is_none() {
-                continue; // It was there for these.
+            let is_said = member.docs.is_some() || member.ty.is_some();
+            if is_table && !is_empty && !is_said && member.reexport_of.is_none() {
+                // It is there for these.
+                let is_hidden =
+                    |m: &Item| m.reexport_of.is_some() && m.visibility == Visibility::Private;
+                if member.members.is_empty() {
+                    continue;
+                }
+                if member.members.iter().all(is_hidden) {
+                    member.visibility = Visibility::Private;
+                }
             }
             let is_name = member.reexport_of.is_some();
             let target = arriving.targets.get(&member.path).filter(|_| is_name);
@@ -406,6 +415,9 @@ impl Moves {
                 // What the module adds to it, or writes anew.
                 for mut own in std::mem::take(&mut member.members) {
                     rebase(&mut own, &member.path, &new.path);
+                    if own.reexport_of.as_ref() == Some(&own.path) {
+                        continue; // The same as is there.
+                    }
                     match new.members.iter_mut().find(|m| m.path == own.path) {
                         Some(known) if own.reexport_of.is_some() => *known = own,
                         Some(known) => {
@@ -449,6 +461,7 @@ impl Moves {
             let is_it = path == target;
             member.reexport_of = Some(target);
             if is_it && !item.kind.is_module() {
+                member.path = path;
                 // What is said there is of the module or type itself.
                 arriving.types.push(member);
             } else {
