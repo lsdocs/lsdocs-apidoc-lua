@@ -21,7 +21,9 @@ use std::path::Path;
 
 use emmylua_parser::LuaLanguageLevel;
 use lsdocs_apidoc::{DocStyle, Item, ItemKind};
-use lsdocs_apidoc_plugin::{Construct, Extracted, Language, RoleDecl, Run, ScopeKind, Vocabulary};
+use lsdocs_apidoc_plugin::{
+    Construct, Extracted, Language, OwnName, RoleDecl, Run, ScopeKind, Vocabulary,
+};
 use lsdocs_plugin_sdk::Plugin;
 use lsdocs_plugin_sdk::protocol::{Diagnostic, Severity};
 use serde_json::Value;
@@ -107,6 +109,18 @@ impl Language for Lua {
 
     fn signature(&self, item: &Item) -> String {
         signature::signature(item)
+    }
+
+    fn signature_names(&self, item: &Item) -> Vec<[u32; 2]> {
+        let search = OwnName {
+            signature: &self.signature(item),
+            name: item.path.last().map_or("", String::as_str),
+            separators: &[".", ":"],
+            links: &self.signature_links(item),
+            // `m.Shape = Shape`: its own name is the first.
+            is_reexport: false,
+        };
+        search.find()
     }
 
     fn reexports_are_names(&self) -> bool {

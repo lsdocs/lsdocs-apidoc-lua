@@ -7,7 +7,7 @@ fn marked(items: &[Item]) -> Vec<String> {
     let all = items.iter().flat_map(Item::walk);
     all.map(|item| {
         let mut text = Lua.signature(item);
-        if let Some([start, end]) = Lua.signature_name(item) {
+        for [start, end] in Lua.signature_names(item).into_iter().rev() {
             text.insert(end as usize, ']');
             text.insert(start as usize, '[');
         }
@@ -34,6 +34,10 @@ M.Shape = Shape
 ---@param Shape Shape
 ---@return Shape
 function Shape:clone(Shape) end
+--- G.
+function Shape:Shape() end
+--- H.
+function M.m(x) end
 --- D.
 M.limit = 3
 --- E.
@@ -53,7 +57,9 @@ return M
             "Shape.[size]: integer",
             "Shape[[\"a key\"]]: string",
             "Shape:[clone](Shape: Shape): Shape",
+            "Shape:[Shape]()",
             "m.[Shape] = Shape",
+            "m.[m](x)",
             "m.[limit] = 3",
             "alias [Mode] = \"a\" | \"b\"",
             "enum [Color]",
