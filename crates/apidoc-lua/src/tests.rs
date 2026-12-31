@@ -8,6 +8,7 @@ mod ldoc_items;
 mod links;
 mod members;
 mod modules;
+mod own_names;
 mod pages;
 mod reported;
 
